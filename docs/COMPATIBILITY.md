@@ -2,9 +2,9 @@
 
 # Compatibility and manual test matrix
 
-> Last reviewed: 2026-11-03. The newest real-device records are `v0.0.2` on Windows, `v0.0.17` on
+> Last reviewed: 2026-12-24. The newest real-device records are `v0.0.2` on Windows, `v0.0.17` on
 > Linux, the single-provider check on `v0.0.19`, the Meta AI and startup-restore checks on
-> `v0.0.23`, the Grok sign-in / sign-out check on `v0.0.24`, the Claude debate check on `v0.0.25`, and the startup update check on `v0.0.26`; the versions in between were not
+> `v0.0.23`, the Grok sign-in / sign-out check on `v0.0.24`, the Claude debate check on `v0.0.25`, the startup update check on `v0.0.26`, and the five-provider check on `v0.0.31`; the versions in between were not
 > re-run item by item.
 >
 > This document records **evidence actually observed**, not guarantees. Provider DOM and sign-in
@@ -148,6 +148,28 @@ providers could not sign in; this release waits for their report.
 | macOS: Claude and Meta AI show a Safari user agent, including Claude's sign-in popup | **Not verified on macOS** (waiting for the user's report). Windows ran automated tests only: the override applies to those two providers on macOS only |
 | macOS: iframe navigations are no longer cancelled by the allowlist (ChatGPT sentinel, Claude hCaptcha) | **Not verified on macOS.** CI compiles on macOS and passes `cargo test` and clippy (run 45790920582) |
 | Windows and Linux behaviour is unchanged | **Automated tests only** (the user-agent override returns nothing for every provider on those two systems; WebView2 already fires only for the main frame) |
+
+### v0.0.31 Claude's human check, Meta AI's new page and fixes from the original project (2026-12-24)
+
+Environment: Windows 11 Pro `10.0.26200`, development build (`pnpm tauri dev`), real signed-in accounts
+on all five providers.
+
+**Claude's Cloudflare check.** The app used to add its scripts at the very start of every page,
+including the check itself, and the check never passed. With those scripts turned off on the same
+profile, the check passed and the signed-in home page opened (1 run). Claude now gets the scripts only
+after the title confirms its own page.
+
+**Meta AI's redesign.** The new composer has a translated label and no test marker, so the app did not
+find it and reported a signed-out page. It is now matched by the structure of its form.
+
+| Item | Result |
+|---|---|
+| All five providers show "Ready" | **Verified** (development build and locally packaged build, 1 run each) |
+| Free mode to all five, answers with formulas and tables | **Verified** (manual test by the maintainer) |
+| Stop mid-answer, image-only message, asking inside the ChatGPT page, replay | **Verified** (manual test by the maintainer) |
+| The fixed Claude pane meeting a human check again | **To verify**: it has not happened since the fix |
+| Answers that arrive after a timeout, full storage, a damaged settings file | **Automated tests only** |
+| macOS and Linux | **CI only** |
 
 ### v0.0.26 Startup update check and automatic update (2026-10-13)
 

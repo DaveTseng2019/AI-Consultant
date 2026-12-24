@@ -6,6 +6,27 @@ The full notes for each version are on [GitHub releases](https://github.com/Dave
 Dates are the release date (UTC). The repo pins `0.0.0` on purpose; the real number is injected by
 the release CI from the tag.
 
+## [v0.0.31](https://github.com/DaveTseng2019/AI-Consultant/releases/tag/v0.0.31) — 2026-12-24
+
+- Fixed: Claude's human check never passed, and the pane stayed on "Opening" or "Checking".
+  The app now waits until Claude's own page is open before it starts working there, so it does not
+  disturb the check. While a check is running, the card shows "Sign in"; complete it in the pane.
+- Fixed: after a redesign, Meta AI showed "Sign in" although you were signed in. The new page
+  is recognised, and answers no longer include the thinking status or source names.
+- Fixed: after Stop or a timeout, that turn cannot send later or affect the next one. The part of the
+  answer already received is kept.
+- Fixed: when storage is full, the app first tries to save the whole conversation. It removes the
+  oldest ones only when there is really no room, never the open one, and tells you when a save fails.
+- Fixed: a replay runs only in its original conversation and never goes to an AI that did not take
+  part. A run record that is too large to save now says why.
+- Changed: a settings file that cannot be read is backed up before it is replaced.
+- Changed: downloaded page settings (adapters) are accepted only from the configured https source, and
+  are refused when they are too large or unsafe.
+- Changed: build and test packages are updated for known security issues.
+- Most of this is ported from the original project. On Windows, questions, Stop, image-only messages,
+  asking inside the ChatGPT page and replay were checked with real accounts on all five AIs. The fixed
+  version has not met Claude's human check again yet. macOS and Linux have automated tests and builds only.
+
 ## [v0.0.30](https://github.com/DaveTseng2019/AI-Consultant/releases/tag/v0.0.30) — 2026-11-26
 
 - Fixed: on macOS, the Claude and Meta AI panes showed "unrecognized browser" and could not sign
