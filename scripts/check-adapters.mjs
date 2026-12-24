@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Ajv from 'ajv';
@@ -145,8 +145,24 @@ const assertEqual = (actual, expectedValue, label) => {
   }
 };
 
-for (const provider of Object.keys(expected)) {
-  const adapter = JSON.parse(await readFile(path.join(adapterDir, `${provider}.json`), 'utf8'));
+// Every adapters/<provider>.json file must have an entry in expected, and every entry a file.
+const providers = Object.keys(expected);
+const adapterFiles = (await readdir(adapterDir)).filter((name) => name.endsWith('.json') && name !== 'schema.json');
+const adapterNames = adapterFiles.map((name) => name.slice(0, -'.json'.length)).sort();
+if (JSON.stringify(adapterNames) !== JSON.stringify([...providers].sort())) {
+  throw new Error(`adapters/ has ${adapterNames.join(', ')}, but the script expects ${[...providers].sort().join(', ')}`);
+}
+const adapters = {};
+for (const provider of providers) {
+  try {
+    adapters[provider] = JSON.parse(await readFile(path.join(adapterDir, `${provider}.json`), 'utf8'));
+  } catch (error) {
+    throw new Error(`adapters/${provider}.json: ${error.message}`, { cause: error });
+  }
+}
+
+for (const provider of providers) {
+  const adapter = adapters[provider];
   if (!validate(adapter)) {
     throw new Error(`${provider}.json schema errors: ${JSON.stringify(validate.errors, null, 2)}`);
   }
@@ -165,17 +181,17 @@ for (const provider of Object.keys(expected)) {
   assertEqual(adapter.responseSelectors, spec.responseSelectors, `${provider}.responseSelectors`);
   assertEqual(adapter.loginDetectors, spec.loginDetectors, `${provider}.loginDetectors`);
   assertEqual(adapter.loggedOutDetectors ?? [], spec.loggedOutDetectors, `${provider}.loggedOutDetectors`);
-  assertEqual(adapter.thinkingDetectors, spec.thinkingDetectors, `${provider}.thinkingDetectors`);
-  assertEqual(adapter.stopButtonSelectors, spec.stopButtonSelectors, `${provider}.stopButtonSelectors`);
+  assertEqual(adapter.thinkingDetectors ?? [], spec.thinkingDetectors, `${provider}.thinkingDetectors`);
+  assertEqual(adapter.stopButtonSelectors ?? [], spec.stopButtonSelectors, `${provider}.stopButtonSelectors`);
 }
 
-const grokAdapter = JSON.parse(await readFile(path.join(adapterDir, 'grok.json'), 'utf8'));
+const grokAdapter = adapters.grok;
 const legacyGrok = { ...grokAdapter, schemaVersion: 1, loggedOutDetectors: ['button[data-testid="login"]'] };
 if (!validate(legacyGrok)) {
   throw new Error(`schema v1 string detector compatibility failed: ${JSON.stringify(validate.errors, null, 2)}`);
 }
-if (validate({ ...grokAdapter, schemaVersion: 1 })) {
-  throw new Error('schema v1 unexpectedly accepted object loggedOutDetectors');
+if (validate({ ...grokAdapter, schemaVersion: 1, loggedOutDetectors: [{ selector: 'button', textIncludes: 'Sign in' }] })) {
+  throw new Error('schema v1 unexpectedly accepted an object detector in loggedOutDetectors');
 }
 if (validate({ ...grokAdapter, loggedOutDetectors: [{ selector: 'button', textIncludes: '' }] })) {
   throw new Error('schema unexpectedly accepted an empty detector text filter');
@@ -183,7 +199,7 @@ if (validate({ ...grokAdapter, loggedOutDetectors: [{ selector: 'button', textIn
 
 // Meta app surface stays on meta.ai. Facebook/Instagram are SSO-only so a live Log in
 // redirect stays in the isolated Meta profile instead of the system browser.
-const metaAdapter = JSON.parse(await readFile(path.join(adapterDir, 'meta.json'), 'utf8'));
+const metaAdapter = adapters.meta;
 assertEqual(metaAdapter.urls.match, ['www.meta.ai/*', 'meta.ai/*'], 'meta.initialSeed.appScopes');
 assertEqual(
   metaAdapter.urls.ssoMatch,
@@ -218,5 +234,27 @@ assertEqual(
   { doneDelayMs: 5000, chunkDebounceMs: 600, statusIntervalMs: 10000, backupPollMs: 3000 },
   'meta.initialSeed.timing',
 );
+
+// isThinking() in injected/engine.ts decides that a page is busy mainly from thinkingDetectors
+// (Grok adds a built-in Stop button), and hasDetector() skips an element whose text content does
+// not pass a detector's text filter: a textIncludes filter skips a Stop button whose text lacks
+// those words, such as an icon-only button without text, and a textExcludes filter skips a button
+// whose text contains the excluded words. So each stop button must be listed once and must also be
+// a thinking detector without a text filter.
+const unconditionalSelectors = (detectors) =>
+  detectors
+    .filter((detector) => typeof detector === 'string' || Object.keys(detector).every((key) => key === 'selector'))
+    .map((detector) => (typeof detector === 'string' ? detector : detector.selector));
+for (const provider of providers) {
+  const adapter = adapters[provider];
+  const stop = adapter.stopButtonSelectors ?? [];
+  const thinking = unconditionalSelectors(adapter.thinkingDetectors ?? []);
+  if (new Set(stop).size !== stop.length) throw new Error(`${provider}.stopButtonSelectors: a selector is listed more than once`);
+  for (const selector of stop) {
+    if (!thinking.includes(selector)) {
+      throw new Error(`${provider}.stopButtonSelectors: ${selector} is not also a thinking detector without a text filter`);
+    }
+  }
+}
 
 console.log('Adapter schema and frozen seed table checks passed.');

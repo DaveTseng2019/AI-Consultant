@@ -10,19 +10,19 @@ import { host, type StoredSnapshotInfo } from '../host';
 import { getLastSnapshot } from '../workflow/snapshot/recorder';
 import { isInactiveStandbyProvider } from '../workflow/graph/preflight';
 import {
-  parseStoredSnapshot,
-  planReplay,
   replaySnapshot,
+  type PrepareReplay,
   type ReplayBlockReason,
   type ReplayPlan,
   type ReplayResult,
 } from '../workflow/snapshot/replay';
+import type { SessionCheckpoint } from '../workflow/sessionCheckpoint';
 import type { ExecutionSnapshot } from '../workflow/snapshot/types';
 import type { ResponseLanguagePolicy } from '../workflow/responseLanguage';
 
 export type ReplaySource =
   | { kind: 'last'; snapshot: ExecutionSnapshot }
-  | { kind: 'stored'; snapshotId: string; info?: StoredSnapshotInfo };
+  | { kind: 'stored'; snapshotId: string; info?: StoredSnapshotInfo; checkpoint?: SessionCheckpoint };
 
 interface ReplayRunOptions {
   question?: string;
@@ -31,6 +31,7 @@ interface ReplayRunOptions {
 
 interface ReplayBlockState {
   reason: ReplayBlockReason;
+  options?: ReplayRunOptions;
   source: ReplaySource;
   detail?: unknown;
   preflight?: Extract<ReplayResult, { ok: false }>['preflight'];
@@ -46,6 +47,10 @@ export interface ReplayPanelProps {
   locale?: Locale;
   responseLanguagePolicy?: ResponseLanguagePolicy;
   activeProviders?: readonly AIProvider[];
+  processing?: boolean;
+  onReplayPreparing?: () => () => void;
+  prepareReplay?: PrepareReplay;
+  onSnapshotStart?: (snapshot: ExecutionSnapshot) => void;
   onReplayWillRun?: (plan: ReplayPlan) => void;
   onReplaySettled?: () => void;
   onSnapshotComplete?: (snapshot: ExecutionSnapshot) => void | Promise<void>;
@@ -105,24 +110,22 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
 
   async startReplay(source: ReplaySource, options: ReplayRunOptions = {}): Promise<ReplayResult | undefined> {
     this.loginRequestGeneration += 1;
+    if (this.props.processing) {
+      this.showBlockedResult(source, { ok: false, blocked: 'busy' });
+      return { ok: false, blocked: 'busy' };
+    }
     const busyKey = sourceKey(source);
     const question = options.question?.trim();
     this.updateState({ busyKey, notice: undefined, block: undefined });
 
-    let planned: ReplayPlan | undefined;
-    let willRun = false;
     try {
-      planned = await this.planReplayForSource(source, options);
-      if (planned && !planned.blocked && (!planned.needsQuestion || question)) {
-        willRun = true;
-        this.props.onReplayWillRun?.({
-          ...planned,
-          question: planned.question ?? question,
-        });
-      }
-
       const result = await replaySnapshot(this.inputForSource(source, question), {
         replayWithCurrentGraph: options.replayWithCurrentGraph,
+        onReplayPreparing: this.props.onReplayPreparing,
+        prepareReplay: this.props.prepareReplay,
+        onSnapshotStart: this.props.onSnapshotStart,
+        onReplayWillRun: this.props.onReplayWillRun,
+        onReplaySettled: this.props.onReplaySettled,
         onSnapshotComplete: this.props.onSnapshotComplete,
         locale: this.locale(),
         responseLanguagePolicy: this.props.responseLanguagePolicy,
@@ -130,7 +133,6 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
       });
 
       if (result.ok) {
-        if (!willRun) this.props.onReplayWillRun?.(result.plan);
         this.updateState({
           block: undefined,
           question: '',
@@ -145,7 +147,7 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
         return result;
       }
 
-      this.showBlockedResult(source, result);
+      this.showBlockedResult(source, result, options);
       return result;
     } catch (error) {
       this.updateState({
@@ -154,7 +156,6 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
       return undefined;
     } finally {
       this.updateState({ busyKey: undefined });
-      this.props.onReplaySettled?.();
     }
   }
 
@@ -282,17 +283,21 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
                     <div key={snapshot.id} className="grid gap-2 p-2 text-xs sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
                       <div className="min-w-0">
                         <div className="truncate font-medium text-zinc-900 dark:text-zinc-100" title={snapshot.question}>
-                          {snapshot.question || this.t('replay.questionNotKept')}
+                          {snapshot.oversized ? snapshot.id : snapshot.question || this.t('replay.questionNotKept')}
                         </div>
-                        <div className="truncate text-zinc-500 dark:text-zinc-500">
-                          {graphLabel(snapshot.graphId, this.locale())} · {localTime(snapshot.createdAt) ?? this.t('replay.createdTimeUnknown')}
-                        </div>
+                        {snapshot.oversized ? (
+                          <div className="text-red-800 dark:text-red-200">{this.t('replay.oversized')}</div>
+                        ) : (
+                          <div className="truncate text-zinc-500 dark:text-zinc-500">
+                            {graphLabel(snapshot.graphId, this.locale())} · {localTime(snapshot.createdAt) ?? this.t('replay.createdTimeUnknown')}
+                          </div>
+                        )}
                       </div>
                       <div className="flex gap-2">
                         <button
                           type="button"
                           className="border border-emerald-300 dark:border-emerald-700 px-2 py-1 text-emerald-700 dark:text-emerald-100 hover:bg-emerald-100 dark:hover:bg-emerald-950 disabled:cursor-not-allowed disabled:opacity-50"
-                          disabled={Boolean(busyKey)}
+                          disabled={Boolean(busyKey) || snapshot.oversized}
                           onClick={() => void this.startReplay(replaySource)}
                         >
                           {this.t('replay.replay')}
@@ -350,7 +355,8 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
             {formatI18n(this.t('replay.originalQuestionDescription'), { source: sourceLabel(block.source, this.locale()) })}
           </p>
           <form className="mt-3 flex flex-col gap-2 sm:flex-row" onSubmit={(event) => this.submitQuestion(event, block)}>
-            <input
+            <textarea
+              rows={3}
               className="min-w-0 flex-1 border border-amber-300 dark:border-amber-800 bg-white dark:bg-zinc-950 px-2 py-1.5 text-zinc-900 dark:text-zinc-100"
               value={question}
               onChange={(event) => this.updateQuestion(event)}
@@ -383,7 +389,7 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
             type="button"
             className="mt-3 border border-emerald-300 dark:border-emerald-700 px-3 py-1.5 text-emerald-700 dark:text-emerald-100 hover:bg-emerald-100 dark:hover:bg-emerald-950 disabled:cursor-not-allowed disabled:opacity-50"
             disabled={Boolean(busyKey)}
-            onClick={() => void this.startReplay(block.source, { replayWithCurrentGraph: true })}
+            onClick={() => void this.startReplay(block.source, { ...block.options, replayWithCurrentGraph: true })}
           >
             {this.t('replay.replayWithCurrentGraph')}
           </button>
@@ -435,6 +441,26 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
       );
     }
 
+    if (block.reason === 'wrong-conversation' || block.reason === 'reset-failed') {
+      return (
+        <div role="alert" className="mt-3 text-xs text-red-800 dark:text-red-200">
+          {this.t(block.reason === 'wrong-conversation' ? 'replay.wrongConversation' : 'input.sessionResetFailed')}
+        </div>
+      );
+    }
+
+    if (block.reason === 'checkpoint-mismatch') {
+      return <div role="alert" className="mt-3 text-xs text-red-800 dark:text-red-200">{this.t('sessionCheckpoint.noMatch')}</div>;
+    }
+
+    if (block.reason === 'busy') {
+      return <div role="alert" className="mt-3 text-xs text-red-800 dark:text-red-200">{this.t('replay.busy')}</div>;
+    }
+
+    if (block.reason === 'missing-recipients') {
+      return <div role="alert" className="mt-3 text-xs text-red-800 dark:text-red-200">{this.t('replay.missingRecipients')}</div>;
+    }
+
     if (block.reason === 'not-found') {
       return <div className="mt-3 border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950 px-3 py-2 text-xs text-red-800 dark:text-red-200">{this.t('replay.snapshotNotFound')}</div>;
     }
@@ -463,31 +489,25 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
     return t(key, this.locale());
   }
 
-  private async planReplayForSource(source: ReplaySource, options: ReplayRunOptions): Promise<ReplayPlan | undefined> {
-    try {
-      if (source.kind === 'last') return planReplay(source.snapshot, { replayWithCurrentGraph: options.replayWithCurrentGraph });
-      const json = await host.snapshot.load(source.snapshotId);
-      if (json === null) return undefined;
-      return planReplay(parseStoredSnapshot(json), { replayWithCurrentGraph: options.replayWithCurrentGraph });
-    } catch {
-      return undefined;
-    }
-  }
-
   private inputForSource(source: ReplaySource, question?: string): Parameters<typeof replaySnapshot>[0] {
     if (source.kind === 'last') return question ? { snapshot: source.snapshot, question } : { snapshot: source.snapshot };
-    return question ? { snapshotId: source.snapshotId, question } : { snapshotId: source.snapshotId };
+    return { snapshotId: source.snapshotId, checkpoint: source.checkpoint, question };
   }
 
-  private showBlockedResult(source: ReplaySource, result: Extract<ReplayResult, { ok: false }>): void {
+  private showBlockedResult(
+    source: ReplaySource,
+    result: Extract<ReplayResult, { ok: false }>,
+    options?: ReplayRunOptions,
+  ): void {
     this.updateState({
       block: {
         reason: result.blocked,
+        options: result.blocked === 'question-required' || result.blocked === 'graph-version-mismatch' ? options : undefined,
         source,
         detail: result.detail,
         preflight: result.preflight,
       },
-      question: result.blocked === 'question-required' ? this.state.question : '',
+      question: result.blocked === 'question-required' ? options?.question ?? '' : '',
     });
   }
 
@@ -495,10 +515,10 @@ export class ReplayPanel extends Component<ReplayPanelProps, ReplayPanelState> {
     event.preventDefault();
     const question = this.state.question.trim();
     if (!question) return;
-    void this.startReplay(block.source, { question });
+    void this.startReplay(block.source, { ...block.options, question });
   }
 
-  private updateQuestion(event: ChangeEvent<HTMLInputElement>): void {
+  private updateQuestion(event: ChangeEvent<HTMLTextAreaElement>): void {
     this.updateState({ question: event.target.value });
   }
 

@@ -1,15 +1,28 @@
-import { POLL_PULL_MS } from '../../shared/constants';
+import { OUTBOX_MAX_BYTES, POLL_PULL_MS, PULL_MAX_DECODED_BYTES } from '../../shared/constants';
 import type { AIProvider, BridgeMessage } from '../../shared/types';
 import { host } from '../host';
+import { ProviderPageReloadedError, ProviderResponseError } from '../workflow/providerResponse';
 import { publishBridgeMessage } from './bus';
 
 export const DONE_WATCHDOG_MS = 5000;
+// Adjacent batches together fill at least one pull budget. Allow a final partial batch.
+const DONE_MAX_BATCHES = 2 * Math.ceil(OUTBOX_MAX_BYTES / PULL_MAX_DECODED_BYTES) + 1;
 export const AWAITING_MAX_MS = 10 * 60 * 1000;
 export const AWAITING_ABSOLUTE_MAX_MS = 60 * 60 * 1000;
 
+interface AbandonedResponse {
+  bootId?: string;
+  cancelled: boolean;
+  cancellation?: Promise<void>;
+}
+
 const lastConsumed = new Map<string, { bootId: string; mid: number }>();
 const pending = new Set<AIProvider>();
+const abandoned = new Map<AIProvider, AbandonedResponse>();
 const degraded = new Set<AIProvider>();
+// Providers answering a question typed on their own page: captured without any host send.
+const nativeTurns = new Set<AIProvider>();
+const nativeTurnDropListeners = new Set<(provider: AIProvider) => void>();
 const pollTimers = new Map<AIProvider, ReturnType<typeof globalThis.setInterval>>();
 const pullInflight = new Map<AIProvider, { promise: Promise<void>; force: boolean }>();
 const activeBoot = new Map<AIProvider, string>();
@@ -65,9 +78,22 @@ export function onProviderBootRotation(listener: (provider: AIProvider) => void)
   return () => bootRotationListeners.delete(listener);
 }
 
+/** Called when a native turn ends without its RESPONSE_DONE, so no more of it will arrive. */
+export function onNativeTurnDropped(listener: (provider: AIProvider) => void): () => void {
+  nativeTurnDropListeners.add(listener);
+  return () => nativeTurnDropListeners.delete(listener);
+}
+
+function dropNativeTurn(provider: AIProvider): void {
+  if (!nativeTurns.delete(provider)) return;
+  for (const listener of [...nativeTurnDropListeners]) listener(provider);
+}
+
 export function handleTitleMessage(message: BridgeMessage): void {
   if (message.transport === 'title' && message.action !== 'STATUS_REPORT') return;
+  const payload = message.payload as { bulkReady?: number; doneReady?: boolean; doneMid?: number } | undefined;
   if (message.provider && message.bootId) {
+    const consumed = lastConsumed.get(message.provider);
     const current = activeBoot.get(message.provider);
     if (current !== message.bootId) {
       // The first boot the host ever sees is startup. A reset clears activeBoot, so fall back to the
@@ -77,14 +103,21 @@ export function handleTitleMessage(message: BridgeMessage): void {
       bootEpoch.set(message.provider, (bootEpoch.get(message.provider) ?? 0) + 1);
       activeBoot.set(message.provider, message.bootId);
       lastSeenBoot.set(message.provider, message.bootId);
-      lastConsumed.delete(message.provider);
+      // Polling can beat even the first title for this document.
+      if (consumed?.bootId !== message.bootId) lastConsumed.delete(message.provider);
       recoverProvider(message.provider);
-      if (rotated) notifyProviderBootRotation(message.provider);
+      const stoppedBoot = abandoned.get(message.provider)?.bootId;
+      if (rotated || (stoppedBoot && stoppedBoot !== message.bootId)) abandoned.delete(message.provider);
+      if (rotated) {
+        dropNativeTurn(message.provider);
+        notifyProviderBootRotation(message.provider);
+      }
     }
+    if (payload?.doneReady === true && typeof payload.doneMid === 'number' &&
+        consumed?.bootId === message.bootId && payload.doneMid <= consumed.mid) return;
   }
   publish(message);
   if (!message.provider) return;
-  const payload = message.payload as { bulkReady?: number; doneReady?: boolean } | undefined;
   if (typeof payload?.bulkReady === 'number' && payload.bulkReady > 0) {
     void pullProvider(message.provider);
     if (payload.doneReady === true) armDoneWatchdog(message.provider);
@@ -113,6 +146,65 @@ export function resetProviderBootState(provider: AIProvider): void {
   bootEpoch.set(provider, (bootEpoch.get(provider) ?? 0) + 1);
   activeBoot.delete(provider);
   lastConsumed.delete(provider);
+  dropNativeTurn(provider);
+  recoverProvider(provider);
+}
+
+export function abandonProviderResponse(provider: AIProvider, cancelled = false): AbandonedResponse {
+  const bootId = activeBoot.get(provider) ?? lastConsumed.get(provider)?.bootId ?? lastSeenBoot.get(provider);
+  const response = { bootId, cancelled };
+  abandoned.set(provider, response);
+  dropNativeTurn(provider);
+  setProviderAwaiting(provider, false);
+  return response;
+}
+
+export function expireProviderResponse(provider: AIProvider): void {
+  if (!pending.has(provider)) return;
+  const response = abandonProviderResponse(provider);
+  response.cancellation = cancelCapture(provider, response).catch(() => undefined);
+}
+
+async function cancelCapture(provider: AIProvider, response: AbandonedResponse): Promise<void> {
+  const boot = response.bootId ?? activeBoot.get(provider);
+  const samePage = boot ? `window.__MAC_BRIDGE__.bootId === ${JSON.stringify(boot)} && ` : '';
+  const message = JSON.stringify({ v: 1, action: 'CANCEL_WORKFLOW', provider });
+  await host.provider.eval(provider, `window.__MAC_BRIDGE__ && ${samePage}window.__MAC_BRIDGE__.dispatch(${message});`);
+  response.cancelled = true;
+}
+
+// A stopped page can still have unacknowledged replies, including batches beyond
+// the first 1 MB. Drain before registering a replacement, even on legacy pages.
+export function drainAbandonedResponses(provider: AIProvider): Promise<void> | undefined {
+  // The engine refuses a send while it still watches a native turn, so abandon that turn too:
+  // it is cancelled and its remainder drained before the host send is dispatched.
+  const response = nativeTurns.has(provider) ? abandonProviderResponse(provider) : abandoned.get(provider);
+  if (response) return releaseAndDrain(provider, response);
+}
+
+async function releaseAndDrain(provider: AIProvider, response: AbandonedResponse): Promise<void> {
+  const epoch = bootEpoch.get(provider);
+  const checkCurrent = () => {
+    if (abandoned.get(provider) !== response || bootEpoch.get(provider) !== epoch) {
+      throw new ProviderPageReloadedError(provider);
+    }
+  };
+  // An empty outbox does not mean the old engine wait has ended. Join a
+  // pending timeout cancellation and retry a refused cancellation or Stop.
+  if (response.cancellation) await response.cancellation;
+  checkCurrent();
+  if (!response.cancelled) {
+    try {
+      await cancelCapture(provider, response);
+    } catch {
+      checkCurrent();
+      throw new ProviderResponseError(provider, '[Error: bridge degraded]', 'bridge degraded');
+    }
+    checkCurrent();
+  }
+  await pullProviderInner(provider, { force: true, drainAfter: 0 });
+  checkCurrent();
+  abandoned.delete(provider);
   recoverProvider(provider);
 }
 
@@ -120,6 +212,11 @@ export function setProviderAwaiting(provider: AIProvider, awaiting: boolean): vo
   awaitingEpoch.set(provider, (awaitingEpoch.get(provider) ?? 0) + 1);
   clearDoneWatchdog(provider);
   if (awaiting) {
+    // Coalesce work within this attempt only. Old completions check their
+    // epoch and promise/token before publishing or clearing the new work.
+    pullInflight.delete(provider);
+    synthesizeInflight.delete(provider);
+    dropNativeTurn(provider);
     pending.add(provider);
     ensurePoll(provider);
     return;
@@ -139,16 +236,22 @@ function ensurePoll(provider: AIProvider): void {
 }
 
 function armDoneWatchdog(provider: AIProvider): void {
-  if (!pending.has(provider)) return;
-  clearDoneWatchdog(provider);
+  if (!pending.has(provider) || doneTimers.has(provider)) return;
   const epoch = awaitingEpoch.get(provider);
   const timer = globalThis.setTimeout(() => {
-    doneTimers.delete(provider);
     void (async () => {
-      await pullProvider(provider, { force: true });
-      if (pending.has(provider) && awaitingEpoch.get(provider) === epoch) {
-        await synthesizeDone(provider, '[Error: bridge degraded]');
+      const current = () => doneTimers.get(provider) === timer &&
+        pending.has(provider) && awaitingEpoch.get(provider) === epoch;
+      // Exclude an overlapping poll's progress from the first forced batch.
+      const poll = pullInflight.get(provider);
+      if (poll && !poll.force) await poll.promise;
+      // The §7.5 final pull can span several capped §7.3 batches.
+      for (let batch = 0; batch < DONE_MAX_BATCHES && current(); batch += 1) {
+        const before = lastConsumed.get(provider)?.mid ?? 0;
+        await pullProvider(provider, { force: true });
+        if ((lastConsumed.get(provider)?.mid ?? 0) <= before) break;
       }
+      if (current()) await synthesizeDone(provider, '[Error: bridge degraded]');
     })();
   }, DONE_WATCHDOG_MS);
   doneTimers.set(provider, timer);
@@ -162,11 +265,12 @@ function clearDoneWatchdog(provider: AIProvider): void {
 
 export async function pullProvider(provider: AIProvider, options: { force?: boolean } = {}): Promise<void> {
   if (degraded.has(provider) && !options.force) return;
+  const turn = awaitingEpoch.get(provider);
   const existing = pullInflight.get(provider);
   if (existing) {
     if (!options.force || existing.force) return existing.promise;
     await existing.promise;
-    if (!pending.has(provider)) return;
+    if (!pending.has(provider) || awaitingEpoch.get(provider) !== turn) return;
     return pullProvider(provider, options);
   }
   const started = pullProviderInner(provider, options).finally(() => {
@@ -176,14 +280,22 @@ export async function pullProvider(provider: AIProvider, options: { force?: bool
   return started;
 }
 
-async function pullProviderInner(provider: AIProvider, options: { force?: boolean }): Promise<void> {
+async function pullProviderInner(provider: AIProvider, options: { force?: boolean; drainAfter?: number }): Promise<void> {
   if (degraded.has(provider) && !options.force) return;
   const epoch = bootEpoch.get(provider);
+  const turn = awaitingEpoch.get(provider);
   const batch = await pullWithRetry(provider);
   // A callback from a closed/reloaded document cannot change the new document's state.
-  if (bootEpoch.get(provider) !== epoch) return;
+  if (bootEpoch.get(provider) !== epoch) {
+    if (options.drainAfter !== undefined) throw new ProviderPageReloadedError(provider);
+    return;
+  }
+  // A delayed peek may have run after the next dispatch. Leave that batch
+  // untouched for the new turn. Idle pulls and explicit drains still discard.
+  if (options.drainAfter === undefined && turn !== awaitingEpoch.get(provider) && pending.has(provider)) return;
   if (!batch) {
-    markDegraded(provider, 'pull_failed');
+    if (turn === awaitingEpoch.get(provider)) markDegraded(provider, 'pull_failed');
+    if (options.drainAfter !== undefined) throw new Error('bridge degraded');
     return;
   }
   let maxMid = 0;
@@ -201,9 +313,19 @@ async function pullProviderInner(provider: AIProvider, options: { force?: boolea
     const current = lastConsumed.get(provider);
     if (current && message.mid <= current.mid) continue;
     lastConsumed.set(provider, { bootId: message.bootId, mid: message.mid });
+    // Consume and ACK stale responses without publishing them to either UI or waiter.
+    const stale = options.drainAfter !== undefined || turn !== awaitingEpoch.get(provider);
+    if (message.action === 'NATIVE_PROMPT') {
+      // No host send announces a native turn, so this message is what opens it.
+      if (stale || pending.has(provider)) continue;
+      nativeTurns.add(provider);
+    } else if (message.action !== 'REPORT_BROKEN' && (
+      stale || (turn !== undefined && !pending.has(provider) && !nativeTurns.has(provider))
+    )) continue;
     // Complete this turn before publishing: subscribers may immediately start another turn.
-    if (message.action === 'RESPONSE_DONE') setProviderAwaiting(provider, false);
+    if (message.action === 'RESPONSE_DONE' && pending.has(provider)) setProviderAwaiting(provider, false);
     publish({ ...message, provider, transport: 'pull' });
+    if (message.action === 'RESPONSE_DONE') nativeTurns.delete(provider);
   }
   if (maxMid > 0 && bootEpoch.get(provider) === epoch) {
     try {
@@ -211,6 +333,14 @@ async function pullProviderInner(provider: AIProvider, options: { force?: boolea
       await host.provider.eval(provider, `window.__MAC_BRIDGE__ && window.__MAC_BRIDGE__.bootId === ${JSON.stringify(providerBoot)} && window.__MAC_BRIDGE__.ackBulk(${maxMid});`);
     } catch {
       // Keep the consumption high-water mark. The next pull retries ACK without redelivery.
+    }
+    if (options.drainAfter !== undefined) {
+      if (bootEpoch.get(provider) !== epoch) throw new ProviderPageReloadedError(provider);
+      if (maxMid <= options.drainAfter) {
+        markDegraded(provider, 'pull_failed');
+        throw new Error('bridge degraded');
+      }
+      return pullProviderInner(provider, { ...options, drainAfter: maxMid });
     }
   }
 }
@@ -220,12 +350,13 @@ function isBulkMessage(value: unknown): value is BridgeMessage & { bootId: strin
   const message = value as Partial<BridgeMessage>;
   return message.v === 1 && typeof message.bootId === 'string' && message.bootId.length > 0 &&
     typeof message.mid === 'number' && Number.isSafeInteger(message.mid) && message.mid > 0 &&
-    (message.action === 'RESPONSE_CHUNK' || message.action === 'RESPONSE_DONE' || message.action === 'REPORT_BROKEN');
+    (message.action === 'RESPONSE_CHUNK' || message.action === 'RESPONSE_DONE' || message.action === 'REPORT_BROKEN' ||
+      message.action === 'NATIVE_PROMPT');
 }
 
 function markDegraded(provider: AIProvider, reason: string): void {
   degraded.add(provider);
-  clearDoneWatchdog(provider);
+  // Suspend ordinary polling, but a DONE hint still requires the §7.5 forced pull.
   const timer = pollTimers.get(provider);
   if (timer !== undefined) globalThis.clearInterval(timer);
   pollTimers.delete(provider);
@@ -247,10 +378,10 @@ function synthesizeDone(provider: AIProvider, payload: string): Promise<void> {
     .then(() => {
       if (awaitingEpoch.get(provider) === epoch) return host.provider.stop(provider);
     })
-    .catch(() => undefined)
-    .then(() => {
+    .then(() => true, () => false)
+    .then((stopped) => {
       if (synthesizeInflight.get(provider)?.token !== token || awaitingEpoch.get(provider) !== epoch) return;
-      setProviderAwaiting(provider, false);
+      abandonProviderResponse(provider, stopped);
       publish({
         v: 1,
         action: 'RESPONSE_DONE',
@@ -275,7 +406,9 @@ function publish(message: BridgeMessage): void {
 }
 
 export async function pullWithRetry(provider: AIProvider): Promise<BridgeMessage[] | null> {
+  const turn = awaitingEpoch.get(provider);
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (turn !== awaitingEpoch.get(provider)) return null;
     try {
       const raw = await host.provider.evalWithCallback(
         provider,
@@ -303,7 +436,9 @@ function sleep(ms: number): Promise<void> {
 export function resetBridgePullForTests(): void {
   lastConsumed.clear();
   pending.clear();
+  abandoned.clear();
   degraded.clear();
+  nativeTurns.clear();
   activeBoot.clear();
   bootEpoch.clear();
   lastSeenBoot.clear();

@@ -39,8 +39,13 @@ export function onWorkflowAbort(listener: (reason: Error) => void): () => void {
   return () => abortListeners.delete(listener);
 }
 
-export async function stopProvider(provider: AIProvider): Promise<void> {
-  await host.provider.stop(provider).catch(() => undefined);
+export async function stopProvider(provider: AIProvider): Promise<boolean> {
+  try {
+    await host.provider.stop(provider);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Take the answer the user can already see, instead of waiting for the detectors to confirm it. */

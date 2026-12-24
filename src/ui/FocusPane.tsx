@@ -44,6 +44,7 @@ export function FocusPane({
   onFocusScroll,
   reportProvider,
   reportBusy,
+  onMoreMenuOpenChange,
   processTrace,
   stepTimeout,
   onStepTimeoutClose,
@@ -76,6 +77,7 @@ export function FocusPane({
   onFocusScroll?: () => void;
   reportProvider: (provider: AIProvider) => Promise<void>;
   reportBusy: boolean;
+  onMoreMenuOpenChange?: (open: boolean) => void;
   processTrace?: ProcessTraceState;
   stepTimeout?: StepTimeoutDialogState;
   onStepTimeoutClose: () => void;
@@ -171,6 +173,7 @@ export function FocusPane({
           onOpenInBrowser={openProviderInBrowser}
           reportProvider={(provider) => runProviderAction(provider, 'report')}
           reportBusy={reportBusy || (providerAction?.action === 'report' && providerAction.status === 'opening')}
+          onMoreMenuOpenChange={onMoreMenuOpenChange}
           stageExpanded={effectiveStageExpanded}
           onToggleStageExpanded={onToggleStageExpanded}
           stageCollapsed={stageCollapsed}
@@ -301,6 +304,7 @@ function FocusStage({
   onOpenInBrowser,
   reportProvider,
   reportBusy,
+  onMoreMenuOpenChange,
   stageExpanded,
   onToggleStageExpanded,
   stageCollapsed,
@@ -325,6 +329,7 @@ function FocusStage({
   onOpenInBrowser: (provider: AIProvider) => Promise<void>;
   reportProvider: (provider: AIProvider) => Promise<void>;
   reportBusy: boolean;
+  onMoreMenuOpenChange?: (open: boolean) => void;
   stageExpanded: boolean;
   onToggleStageExpanded?: () => void;
   stageCollapsed: boolean;
@@ -339,7 +344,12 @@ function FocusStage({
   const moreMenuId = `provider-actions-${provider}`;
 
   useEffect(() => {
+    setMoreMenuOpen(false);
+  }, [provider]);
+
+  useEffect(() => {
     if (!moreMenuOpen) return;
+    onMoreMenuOpenChange?.(true);
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setMoreMenuOpen(false);
     };
@@ -353,8 +363,9 @@ function FocusStage({
     return () => {
       document.removeEventListener('keydown', closeOnEscape);
       document.removeEventListener('pointerdown', closeOnOutsidePointer);
+      onMoreMenuOpenChange?.(false);
     };
-  }, [moreMenuOpen]);
+  }, [moreMenuOpen, onMoreMenuOpenChange]);
 
   const collapseToggle = (
     <button
@@ -569,9 +580,9 @@ function FocusStage({
           centerTextFinal={centerTextFinal}
           idleText={showLoginCta ? t('provider.signInPrompt') : state.dom === 'ready' ? t('provider.centerReady') : t('provider.checking')}
         />
-      ) : state.webview === 'loaded' ? (
+      ) : hidden ? (
         <div className="grid flex-1 place-items-center p-3 text-xs text-zinc-500 dark:text-zinc-500">
-          {hidden ? t('provider.nativeWebviewHidden') : t('provider.nativeWebviewCentered')}
+          {t('provider.nativeWebviewHidden')}
         </div>
       ) : null}
       </div>

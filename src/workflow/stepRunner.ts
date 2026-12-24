@@ -1,4 +1,5 @@
 import type { AIProvider } from '../../shared/types';
+import { publishBridgeMessage } from '../bridge/bus';
 import { resetProviderPullState } from '../bridge/pull';
 import {
   abortWorkflow,
@@ -72,7 +73,12 @@ export async function runStep(
       // nothing newer than the send is there, ask again rather than pass an old answer downstream.
       while (action === 'take') {
         const late = await takeLateProviderResponse(provider);
-        if (late.trim()) return { response: late, turn: reservedTurn ?? -1 };
+        checkAborted();
+        if (late.trim()) {
+          // Read straight from the page, so nothing else tells the chat bubble about this answer.
+          publishBridgeMessage({ v: 1, action: 'RESPONSE_DONE', provider, payload: late, transport: 'local' });
+          return { response: late, turn: reservedTurn ?? -1 };
+        }
         action = await awaitStepTimeoutAction(provider, failureKind, recoveryDetail, true);
       }
       if (action === 'retry') {

@@ -52,6 +52,13 @@ describe('focus layout helpers', () => {
     expect(clampFocusPaneWidth(900, 700)).toBe(420);
   });
 
+  it('keeps a saved split independent of the temporary window limit', () => {
+    const preferred = normalizeSettings({ focusPaneWidth: 620 }).focusPaneWidth;
+    expect([1280, 960, 1440, 1280].map((width) => clampFocusPaneWidth(preferred, width)))
+      // This repo keeps a wider minimum center column, so a narrow window clamps the pane further.
+      .toEqual([620, 434, 620, 620]);
+  });
+
   it('emits the focus two-pane grid template string', () => {
     expect(focusGridTemplateColumns(620)).toBe('620px 6px minmax(520px, 1fr)');
     expect(focusGridTemplateColumns(620.6)).toBe('621px 6px minmax(520px, 1fr)');

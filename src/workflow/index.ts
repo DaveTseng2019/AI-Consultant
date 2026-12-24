@@ -1,10 +1,11 @@
 import type { AIProvider, ChatMode, ModeRoles, WorkflowPresetId } from '../../shared/types';
-import { AI_PROVIDERS, CHAT_MODES, DEFAULT_FREE_TARGET_PROVIDERS } from '../../shared/constants';
+import { AI_PROVIDERS, DEFAULT_FREE_TARGET_PROVIDERS } from '../../shared/constants';
 import { getRuntimeAppVersion } from '../appVersion';
+import { onBridgeMessage } from '../bridge/bus';
 import { host } from '../host';
 import type { Locale } from '../i18n/resolve';
 import { formatI18n, t } from '../i18n/t';
-import { abortWorkflow, getInFlightProviders, WORKFLOW_CANCELLED } from './cancel';
+import { abortWorkflow, checkAborted, getInFlightProviders, WORKFLOW_CANCELLED } from './cancel';
 import { emitSystemError, sendWorkflowStatus } from './events';
 import { executeGraph, preflightGraph, workflowGraphs } from './graph';
 import type { PreflightResult } from './preflight';
@@ -12,14 +13,16 @@ import { prepareWorkflowRun } from './runtime';
 import type { ResponseLanguagePolicy } from './responseLanguage';
 import { isProviderPageReloadedError } from './providerResponse';
 import { isSendable } from './sendability';
-import { persistSnapshotIfEnabled } from './snapshot/persistence';
+import { persistSnapshotIfEnabled, type SnapshotPersistenceOptions } from './snapshot/persistence';
 import type { SnapshotRedactionTier } from './snapshot/types';
 import { tearDownWaiters } from './teardown';
 import { cancelPendingStepTimeoutAction } from './stepTimeout';
 
 export interface RunWorkflowParams {
+  isCurrent?: () => boolean;
   text: string;
   context?: string;
+  pendingContextProviders?: Set<AIProvider>;
   mode: ChatMode;
   presetId?: WorkflowPresetId;
   roles?: ModeRoles;
@@ -28,8 +31,11 @@ export interface RunWorkflowParams {
   standbyProvider?: AIProvider;
   checkpoints?: boolean;
   locale?: Locale;
+  snapshotId?: string;
   snapshotPersistence?: boolean;
+  onSnapshotSaveFailed?: SnapshotPersistenceOptions['onFailure'];
   snapshotRedactionTier?: SnapshotRedactionTier;
+  onSnapshotRecorded?: (snapshotId: string) => void;
   responseLanguagePolicy?: ResponseLanguagePolicy;
 }
 
@@ -44,17 +50,30 @@ let activeWorkflowRun: ActiveWorkflowRun | undefined;
 let workflowStartGate = Promise.resolve();
 
 export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflowResult> {
-  const run = await beginWorkflowRun();
+  // The start gate can wait for a previous run. Its eventual reset must not erase Stop.
+  let cancelled = false;
+  const unsubscribe = onBridgeMessage((message) => {
+    if (message.action === 'CANCEL_WORKFLOW') cancelled = true;
+  });
+  const isCurrent = () => !cancelled && params.isCurrent?.() !== false;
   try {
-    return await runPreparedWorkflow(params);
+    const run = await beginWorkflowRun();
+    try {
+      if (!isCurrent()) return { ok: true };
+      return await runPreparedWorkflow({ ...params, isCurrent });
+    } finally {
+      run.finish();
+    }
   } finally {
-    run.finish();
+    unsubscribe();
   }
 }
 
 async function runPreparedWorkflow({
+  isCurrent,
   text,
   context,
+  pendingContextProviders,
   mode,
   presetId,
   roles,
@@ -63,64 +82,66 @@ async function runPreparedWorkflow({
   standbyProvider,
   checkpoints,
   locale,
+  snapshotId,
   snapshotPersistence,
+  onSnapshotSaveFailed,
   snapshotRedactionTier,
+  onSnapshotRecorded,
   responseLanguagePolicy,
 }: RunWorkflowParams): Promise<RunWorkflowResult> {
   const snapshotOptions = {
     enabled: snapshotPersistence,
+    onFailure: onSnapshotSaveFailed,
     tier: snapshotRedactionTier,
+    context,
   };
   try {
     const appVersion = await getRuntimeAppVersion();
+    if (isCurrent?.() === false) return { ok: true };
+    checkAborted();
     const graphOptions = {
-      onSnapshotComplete: (snapshot: Parameters<typeof persistSnapshotIfEnabled>[0]) =>
-        persistSnapshotIfEnabled(snapshot, snapshotOptions),
+      snapshotId,
+      isCurrent,
+      onSnapshotComplete: (snapshot: Parameters<typeof persistSnapshotIfEnabled>[0]) => {
+        onSnapshotRecorded?.(snapshot.snapshotId);
+        return persistSnapshotIfEnabled(snapshot, snapshotOptions);
+      },
       ...(appVersion ? { appVersion } : {}),
     };
-    if (presetId === 'brainstorm') {
-      const graph = workflowGraphs.brainstorm;
-      const preflight = await preflightGraph(graph, roles, activeProviders, standbyProvider);
-      if (!preflight.ok) return { ok: false, preflight };
-
-      await executeGraph(
-      graph,
-      { text, context, roles: preflight.roles ?? roles, substitutions: preflight.substitutions, checkpoints, locale, responseLanguagePolicy },
-      graphOptions,
-    );
-      return { ok: true };
-    }
-
-    if (!CHAT_MODES[mode].serial) {
+    const graph = workflowGraphs[presetId === 'brainstorm' ? presetId : mode];
+    const common = { text, context, pendingContextProviders, checkpoints, locale, responseLanguagePolicy };
+    if (graph.preflight.kind === 'free') {
       const snapshot = await host.connections.get();
-      const sendable = snapshot.filter(isSendable).map((state) => state.provider);
+      if (isCurrent?.() === false) return { ok: true };
+      checkAborted();
+      const sendable = new Set(snapshot.filter(isSendable).map((state) => state.provider));
       const active = activeProviders ?? DEFAULT_FREE_TARGET_PROVIDERS;
-      const targetSet =
-        targets === undefined
-          ? sendable.filter((provider) => active.includes(provider))
-          : targets.filter((provider) => sendable.includes(provider) && active.includes(provider));
+      const selected = [...new Set(targets ?? sendable)].filter(
+        (provider) => sendable.has(provider) && active.includes(provider),
+      );
+      if (selected.length === 0) {
+        sendWorkflowStatus('');
+        if (!targets?.length) return { ok: true };
+        emitSystemError(t('input.sendFailed', locale ?? 'en'));
+        return { ok: false, preflight: { ok: false, unavailable: [...new Set(targets)], aliased: [] } };
+      }
+      await executeGraph(graph, { ...common, targets: selected }, graphOptions);
+    } else {
+      const preflight = await preflightGraph(graph, roles, activeProviders, standbyProvider);
+      if (isCurrent?.() === false) return { ok: true };
+      checkAborted();
+      if (!preflight.ok) return { ok: false, preflight };
       await executeGraph(
-        workflowGraphs.free,
-        { text, context, targets: targetSet, checkpoints, locale, responseLanguagePolicy },
-        graphOptions,
-      );
-      return { ok: true };
-    }
-
-    const serialMode = mode as Exclude<ChatMode, 'free'>;
-    const graph = workflowGraphs[serialMode];
-    const preflight = await preflightGraph(graph, roles, activeProviders, standbyProvider);
-    if (!preflight.ok) return { ok: false, preflight };
-
-    await executeGraph(
         graph,
-        { text, context, roles: preflight.roles ?? roles, substitutions: preflight.substitutions, checkpoints, locale, responseLanguagePolicy },
+        { ...common, roles: preflight.roles ?? roles, substitutions: preflight.substitutions },
         graphOptions,
       );
-
+    }
     return { ok: true };
   } catch (error) {
     await tearDownWaiters(getInFlightProviders(), { stopClick: true });
+    // Stop has already released the controls. A different session may be open.
+    if (isCurrent?.() === false) return { ok: true };
     // A user cancel is not a failure to report: the bubble would land in whatever conversation
     // is on screen by then, which after "new conversation" is the fresh, unrelated one.
     if ((error as Error).message !== WORKFLOW_CANCELLED) emitSystemError(workflowFailureText(error, locale));
@@ -138,10 +159,13 @@ function workflowFailureText(error: unknown, locale: Locale | undefined): string
   return error instanceof Error ? error.message : String(error);
 }
 
-async function beginWorkflowRun(): Promise<ActiveWorkflowRun> {
+export function beginWorkflowRun(): Promise<ActiveWorkflowRun>;
+export function beginWorkflowRun(ifBusy: 'refuse'): Promise<ActiveWorkflowRun | undefined>;
+export async function beginWorkflowRun(ifBusy?: 'refuse'): Promise<ActiveWorkflowRun | undefined> {
   const releaseStartGate = await acquireWorkflowStartGate();
   try {
     const previous = activeWorkflowRun;
+    if (previous && ifBusy === 'refuse') return undefined;
     if (previous) {
       const previousProviders = getInFlightProviders();
       abortWorkflow();

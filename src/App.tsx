@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AI_PROVIDERS, CHAT_MODES, DEFAULT_FREE_TARGET_PROVIDERS, isSeatedProvider, seatedProviders } from '../shared/constants';
 import type { AIProvider, BridgeMessage, ChatMode, ProviderState, WorkflowPresetId } from '../shared/types';
-import { startBridgePull, resetProviderBootState, resetProviderPullState } from './bridge/pull';
+import { onNativeTurnDropped, startBridgePull, resetProviderBootState, resetProviderPullState } from './bridge/pull';
 import { isRenderableResponseMessage } from './bridge/render';
 import { publishBridgeMessage } from './bridge/bus';
 import { getRuntimeAppVersion } from './appVersion';
@@ -48,13 +48,14 @@ import {
   ProviderSessionResetError,
   type ActiveProviderResponse,
 } from './ui/conversationContinuity';
+import { createConnectionStartup } from './ui/connectionStartup';
 import { FocusPane, type CenterSurface } from './ui/FocusPane';
 import { InputBar } from './ui/InputBar';
 import { MarkdownText } from './ui/MarkdownText';
 import { makeFileDragGuard } from './ui/fileDrop';
 import { PreflightDialog } from './ui/PreflightDialog';
 import { PresetCatalog } from './ui/PresetCatalog';
-import { createProcessTrace, reduceProcessTraceEvent, settleProcessTrace, type ProcessTraceState } from './ui/processTraceModel';
+import { createProcessTrace, reduceProcessTraceEvent, responseInterruption, settleProcessTrace, type ProcessTraceState } from './ui/processTraceModel';
 import { ReplayPanel, type ReplaySource } from './ui/ReplayPanel';
 import { SessionCheckpointNotice } from './ui/SessionCheckpointNotice';
 import { loadSessionSidebarCollapsed, saveSessionSidebarCollapsed } from './ui/sessionSidebarPreference';
@@ -132,14 +133,16 @@ import {
 import { loadFreeTargetSelection, saveFreeTargetSelection } from './ui/freeTargetSelectionPreference';
 import { loadWorkflowPreset, saveWorkflowPreset } from './ui/workflowPresetPreference';
 import { useOverlayGuard } from './ui/useOverlayGuard';
-import { buildMarkdown, exportFilename, matchingSnapshotForConversation, storedSnapshotIdForConversation } from './ui/exportMarkdown';
+import { buildMarkdown, exportFilename, matchingSnapshotForConversation, storedSnapshotIdForConversation, type SnapshotOrigin } from './ui/exportMarkdown';
 import { buildHtml } from './ui/exportHtml';
 import { ProviderLogo } from './ui/ProviderLogo';
-import { formatReportBody, type AdapterNotice, type ReportDigest } from './ui/reportBroken';
+import { formatReportBody, parseReportDigest, type AdapterNotice, type ReportDigest } from './ui/reportBroken';
 import type { CustomAction } from './ui/settingsModel';
 import { persistSnapshotIfEnabled, writeSnapshot } from './workflow/snapshot/persistence';
-import { getLastSnapshot } from './workflow/snapshot/recorder';
-import type { ReplayPlan } from './workflow/snapshot/replay';
+import { getCurrentSnapshot, getLastSnapshot } from './workflow/snapshot/recorder';
+import { onFirstDispatch } from './workflow/state';
+import { createLinkedSnapshotId, matchesReplayConversation, snapshotQuestionMessage } from './workflow/snapshot/conversation';
+import type { PrepareReplay, ReplayPlan } from './workflow/snapshot/replay';
 import type { ExecutionSnapshot } from './workflow/snapshot/types';
 import {
   eventFromAdapterNotice,
@@ -178,6 +181,13 @@ function initialConversationState(): { sessions: ConversationSession[]; active: 
   return { sessions: upsertConversationSession(loaded, active), active };
 }
 
+function restoredContext(session: ConversationSession) {
+  // Freeze the restored history so later provider-specific turns cannot be
+  // swept into a different provider's first send.
+  const context = buildConversationReplayContext(session.messages);
+  return context ? { sessionId: session.id, context, pending: new Set(PROVIDERS) } : undefined;
+}
+
 function conversationMessages(messages: readonly Bubble[]): ConversationSessionMessage[] {
   return messages.map((message) => ({
     id: message.id,
@@ -191,24 +201,20 @@ function conversationMessages(messages: readonly Bubble[]): ConversationSessionM
   }));
 }
 
-function persistConversationSessions(sessions: readonly ConversationSession[]): ConversationSession[] {
-  const result = saveConversationSessionsWithQuotaRecovery(sessions);
+function persistConversationSessions(
+  sessions: readonly ConversationSession[],
+  activeSessionId: string,
+  protectedSessionIds?: readonly string[],
+) {
+  const result = saveConversationSessionsWithQuotaRecovery(sessions, undefined, activeSessionId, protectedSessionIds);
   if (!result.saved) {
     recordEventLog({
       kind: 'workflow-error',
       summary: 'Conversation history save failed; recent messages may be lost on restart',
       detail: { sessions: sessions.length, reason: result.reason ?? 'unknown' },
     });
-    return [...sessions];
   }
-  if (result.evictedSessionIds.length > 0) {
-    recordEventLog({
-      kind: 'workflow-error',
-      summary: 'Oldest conversation history was removed to stay within local storage quota',
-      detail: { evictedSessionIds: result.evictedSessionIds.join(',') },
-    });
-  }
-  return result.sessions;
+  return result;
 }
 
 function bubblesFromSession(session: ConversationSession): Bubble[] {
@@ -316,7 +322,7 @@ export default function App() {
       ]),
     ) as Record<AIProvider, ProviderState>,
   );
-  const [sessions, setSessions] = useState<ConversationSession[]>(initialConversation.sessions);
+  const [{ sessions, saved: historySaved }, setSessions] = useState({ sessions: initialConversation.sessions, saved: true });
   const [activeSessionId, setActiveSessionId] = useState(initialConversation.active.id);
   const [sessionSidebarCollapsed, setSessionSidebarCollapsed] = useState(loadSessionSidebarCollapsed);
   const [messages, setMessages] = useState<Bubble[]>(() => bubblesFromSession(initialConversation.active));
@@ -348,11 +354,14 @@ export default function App() {
   const [sessionCheckpointReplayBusy, setSessionCheckpointReplayBusy] = useState(false);
   const [reportPreview, setReportPreview] = useState<{ provider: AIProvider; digest: ReportDigest; body: string } | null>(null);
   const [reportBusy, setReportBusy] = useState(false);
-  const [adapterNotice, setAdapterNotice] = useState<AdapterNotice | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [adapterNotices, setAdapterNotices] = useState<AdapterNotice[]>([]);
+  const adapterNotice = adapterNotices[0];
   const [sharing, setSharing] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings>(() => defaultSettings());
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [initialRestoreComplete, setInitialRestoreComplete] = useState(false);
+  const [connectionRetrying, setConnectionRetrying] = useState(false);
   const [connectionSnapshotLoaded, setConnectionSnapshotLoaded] = useState(false);
   const [focusPaneWidth, setFocusPaneWidth] = useState(() => defaultSettings().focusPaneWidth);
   const [sidebarWidth, setSidebarWidth] = useState(() => defaultSettings().sessionSidebarWidth);
@@ -378,6 +387,7 @@ export default function App() {
   const transcriptRef = useRef<HTMLDivElement | null>(null);
   const transcriptStickToEndRef = useRef(true);
   const transcriptSessionRef = useRef<string>();
+  const snapshotOriginRef = useRef<SnapshotOrigin>();
   const transcriptLastMessageIdRef = useRef<string>();
   const statesRef = useRef(states);
   const userHiddenRef = useRef<Set<AIProvider>>(userHidden);
@@ -410,12 +420,14 @@ export default function App() {
   const lastLayoutWidthsRef = useRef<{ window: number; container: number } | undefined>(undefined);
   const dragStartSidebarWidth = useRef(defaultSettings().sessionSidebarWidth);
   const activeResponses = useRef(new Map<AIProvider, ActiveProviderResponse>());
-  const replayContextSessionRef = useRef<string | undefined>(
-    initialConversation.active.messages.length > 0 ? initialConversation.active.id : undefined,
-  );
+  // Answers to questions typed on a provider page. They belong to no workflow run.
+  const nativeResponses = useRef(new Map<AIProvider, ActiveProviderResponse>());
+  const initialContext = useMemo(() => restoredContext(initialConversation.active), [initialConversation]);
+  const replayContextSessionRef = useRef(initialContext);
   const pendingProviderResetRef = useRef<Set<AIProvider>>(new Set());
-  const providerSessionResetAttemptRef = useRef(0);
+  const currentSessionRef = useRef(activeSessionId);
   const workflowExecutionGenerationRef = useRef(0);
+  const replayExecutionGenerationRef = useRef<number>();
   const workflowExecutionTailRef = useRef<Promise<void>>(Promise.resolve());
   const pullBridge = useRef(new Map<AIProvider, PullBridgeState>());
   const replayPanelRef = useRef<ReplayPanel | null>(null);
@@ -500,7 +512,9 @@ export default function App() {
   const centerTextFinal = latestCenterBubble?.final === true;
 
   const overlayGuardOpen =
-    (Boolean(preflight) && !preflightLoginPending) || Boolean(stepTimeout?.timedOut) || settingsOpen || Boolean(reportPreview) || processTraceDetailOpen || messagesMaximized;
+    (Boolean(preflight) && !preflightLoginPending) || Boolean(stepTimeout?.timedOut) || settingsOpen ||
+    // Report closes the menu before its preview opens; stay guarded while the report is collected.
+    moreMenuOpen || reportBusy || Boolean(reportPreview) || processTraceDetailOpen || messagesMaximized;
   const manualFocusIdlePaused = Boolean(checkpoint) || Boolean(stepTimeout);
   overlayGuardOpenRef.current = overlayGuardOpen;
   stageCollapsedRef.current = stageCollapsed;
@@ -636,32 +650,47 @@ export default function App() {
     saveSessionSidebarCollapsed(sessionSidebarCollapsed);
   }, [sessionSidebarCollapsed]);
 
+  const pendingConversationSave = useRef<(protectedSessionIds?: readonly string[]) => void>();
   useEffect(() => {
     if (!targetSelection.userTouched) return;
     saveFreeTargetSelection({ targets: targetSelection.targets, userTouched: true });
   }, [targetSelection]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setSessions((current) => {
-        const existing = current.find((session) => session.id === activeSessionId);
-        const storedMessages = conversationMessages(messages);
-        const storedPresetId = conversationPresetId(presetId, mode);
-        if (existing && !sessionContentChanged(existing, storedMessages, mode, storedPresetId)) return current;
-        const base = existing ?? createConversationSession({ id: activeSessionId, mode, presetId: storedPresetId });
-        const next = upsertConversationSession(current, {
-          ...base,
-          title: titleFromFirstUserMessage(storedMessages),
-          updatedAt: Date.now(),
-          mode,
-          presetId: storedPresetId,
-          messages: storedMessages,
-        });
-        return persistConversationSessions(next);
+    const flush = (protectedSessionIds?: readonly string[]) => {
+      if (pendingConversationSave.current !== flush) return;
+      pendingConversationSave.current = undefined;
+      const existing = sessions.find((session) => session.id === activeSessionId);
+      const storedMessages = conversationMessages(messages);
+      const storedPresetId = conversationPresetId(presetId, mode);
+      if (existing && !sessionContentChanged(existing, storedMessages, mode, storedPresetId)) return;
+      const base = existing ?? createConversationSession({ id: activeSessionId, mode, presetId: storedPresetId });
+      const updatedAt = Date.now();
+      const next = upsertConversationSession(sessions, {
+        ...base,
+        title: titleFromFirstUserMessage(storedMessages),
+        createdAt: Math.min(base.createdAt, updatedAt),
+        updatedAt,
+        mode,
+        presetId: storedPresetId,
+        messages: storedMessages,
       });
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [activeSessionId, messages, mode, presetId]);
+      // A page closing may never run another React state updater.
+      setSessions(persistConversationSessions(next, activeSessionId, protectedSessionIds));
+    };
+    pendingConversationSave.current = flush;
+    const timer = window.setTimeout(flush, 300);
+    const onExit = () => flush();
+    window.addEventListener('pagehide', onExit);
+    window.addEventListener('beforeunload', onExit);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', onExit);
+      window.removeEventListener('beforeunload', onExit);
+    };
+  }, [activeSessionId, messages, mode, presetId, sessions]);
+
+  useEffect(() => () => pendingConversationSave.current?.(), []);
 
   const setManualFocusLock = useCallback((lock: ManualFocusLock | undefined) => {
     manualFocusLockRef.current = lock;
@@ -716,7 +745,9 @@ export default function App() {
 
   useEffect(() => {
     if (!adapterNotice) return;
-    const t = window.setTimeout(() => setAdapterNotice(null), 5000);
+    const t = window.setTimeout(() => {
+      setAdapterNotices((current) => current[0] === adapterNotice ? current.slice(1) : current);
+    }, 5000);
     return () => window.clearTimeout(t);
   }, [adapterNotice]);
 
@@ -740,7 +771,15 @@ export default function App() {
     void host.adapter
       .onNotice((notice) => {
         if (disposed) return;
-        setAdapterNotice(notice);
+        setAdapterNotices((current) => {
+          // Keep each warning and downgrade visible for its full interval.
+          // Only the latest routine success needs a banner.
+          const queued = current.filter((item) => item.kind !== 'updated');
+          if (queued.some((item) => item.provider === notice.provider && item.kind === notice.kind && item.version === notice.version)) {
+            return current;
+          }
+          return [...queued, notice];
+        });
         recordEventLog(eventFromAdapterNotice(notice));
       })
       .then((fn) => {
@@ -815,13 +854,21 @@ export default function App() {
     };
   }, []);
 
+  const writeSettings = useCallback(async (settings: AppSettings) => {
+    try {
+      await host.settings.set(settings);
+    } catch {
+      setShareNotice({ kind: 'error', text: translateKey('settings.saveFailed', localeRef.current) });
+    }
+  }, []);
+
   const persistSettingsPatch = useCallback(async (patch: Partial<AppSettings>) => {
     const next = mergeSettings(settingsRef.current, patch);
     settingsRef.current = next;
     setAppSettings(next);
     setLanguage(next.language);
-    await host.settings.set(next);
-  }, [setLanguage]);
+    await writeSettings(next);
+  }, [setLanguage, writeSettings]);
 
   // "Skip this version", from the startup notice or the install dialog. The notice goes away with it.
   const skipUpdateVersion = useCallback(async (tagName: string) => {
@@ -888,22 +935,48 @@ export default function App() {
     };
   }, [setCenterSurfaceMode, setLanguage]);
 
+  const markResponsesCancelled = useCallback((responses: Iterable<ActiveProviderResponse>) => {
+    const interrupted = new Set([...responses].map(({ id }) => id));
+    if (!interrupted.size) return;
+    const cancelled = translateKey('chat.cancelled', localeRef.current);
+    setMessages((current) => current.map((bubble) =>
+      bubble.role === 'ai' && !bubble.final && interrupted.has(bubble.id)
+        ? { ...bubble, final: true, modeRole: [bubble.modeRole, cancelled].filter(Boolean).join(' · ') }
+        : bubble,
+    ));
+  }, []);
+
+  const finalizeInterruptedResponses = useCallback(() => {
+    markResponsesCancelled(activeResponses.current.values());
+    activeResponses.current.clear();
+  }, [markResponsesCancelled]);
+
+  // A host send or a page reload ends a native turn early; nothing else will finish its bubble.
+  useEffect(() => onNativeTurnDropped((provider) => {
+    const response = nativeResponses.current.get(provider);
+    if (!response) return;
+    nativeResponses.current.delete(provider);
+    markResponsesCancelled([response]);
+  }), [markResponsesCancelled]);
+
   useEffect(() => {
     const handleBridgeMessage = (message: BridgeMessage) => {
       recordEventLog(eventFromBridgeMessage(message));
       if (message.action === 'STATUS_REPORT' && message.provider) {
-        const payload = message.payload as { bridge?: 'ok' | 'degraded'; reason?: string } | undefined;
-        if (payload?.bridge) {
+        const payload = message.payload as { bridge?: unknown; reason?: unknown } | undefined;
+        const bridge = payload?.bridge;
+        if (bridge === 'ok' || bridge === 'degraded') {
+          const reason = typeof payload?.reason === 'string' ? payload.reason : undefined;
           if (message.transport === 'local') {
-            if (payload.bridge === 'degraded') pullBridge.current.set(message.provider, { bridge: 'degraded', reason: payload.reason });
+            if (bridge === 'degraded') pullBridge.current.set(message.provider, { bridge, reason });
             else pullBridge.current.delete(message.provider);
           }
           setStates((current) => ({
             ...current,
             [message.provider as AIProvider]: {
               ...current[message.provider as AIProvider],
-              bridge: payload.bridge,
-              bridgeReason: payload.reason,
+              bridge,
+              bridgeReason: reason,
             },
           }));
         }
@@ -914,6 +987,7 @@ export default function App() {
         setWorkflowStatus(status);
         setProcessTrace((current) => (current ? reduceProcessTraceEvent(current, message, localeRef.current) : current));
         if (status === '') {
+          finalizeInterruptedResponses();
           setManualFocusLock(undefined);
           setStepTimeout((current) => nextStepTimeoutState(current, { type: 'settle' }));
         }
@@ -950,6 +1024,7 @@ export default function App() {
       if (message.action === 'NATIVE_PROMPT') {
         const prompt = typeof message.payload === 'string' ? message.payload.trim() : '';
         if (!prompt || !message.provider) return;
+        nativeResponses.current.set(message.provider, createActiveProviderResponse(message.provider));
         setMessages((current) => [
           ...current,
           { id: createConversationMessageId('user'), role: 'user', provider: message.provider, content: prompt, final: true },
@@ -957,13 +1032,21 @@ export default function App() {
         return;
       }
       if (!isRenderableResponseMessage(message) || !message.provider) return;
-      setProcessTrace((current) => (current ? reduceProcessTraceEvent(current, message, localeRef.current) : current));
-      let active = activeResponses.current.get(message.provider);
+      // Only the page sends the text of a native turn; local outcomes belong to the run.
+      const native = message.transport === 'pull' ? nativeResponses.current.get(message.provider) : undefined;
+      if (!native) {
+        setProcessTrace((current) => (current ? reduceProcessTraceEvent(current, message, localeRef.current) : current));
+      }
+      let active = native ?? activeResponses.current.get(message.provider);
       if (!active) {
         active = createActiveProviderResponse(message.provider);
         activeResponses.current.set(message.provider, active);
       }
       const { content, truncated } = renderablePayload(message.payload);
+      const outcome = responseInterruption(message);
+      const interrupted = outcome !== undefined;
+      const interruptionLabel = outcome === 'error' && content !== translateKey('stepTimeout.title', localeRef.current)
+        ? translateKey('processTrace.error', localeRef.current) : content;
       if (
         message.action === 'RESPONSE_DONE' &&
         isGeneratedImageResponse(content) &&
@@ -977,10 +1060,19 @@ export default function App() {
         if (existing) {
           return current.map((bubble) =>
             bubble.id === id
-              ? { ...bubble, content, truncated, final: message.action === 'RESPONSE_DONE' ? true : bubble.final }
+              ? {
+                  ...bubble,
+                  content: interrupted ? bubble.content : content,
+                  modeRole: interrupted ? [bubble.modeRole, interruptionLabel].filter(Boolean).join(' · ') : bubble.modeRole,
+                  truncated: interrupted ? bubble.truncated : truncated,
+                  final: message.action === 'RESPONSE_DONE' ? true : bubble.final,
+                }
               : bubble,
           );
         }
+        // Skip without a partial has only a trace row. A silent Free failure uses
+        // the same non-replayable error shape as a provider error.
+        if (outcome === 'skipped') return current;
         return [
           ...current,
           {
@@ -988,47 +1080,47 @@ export default function App() {
             role: 'ai',
             provider: message.provider,
             modeRole: active.label,
-            content,
+            content: outcome === 'error' && message.transport === 'local' && typeof message.payload === 'object'
+              ? `[Error: ${content}]` : content,
             truncated,
             final: message.action === 'RESPONSE_DONE',
           },
         ];
       });
       if (message.action === 'RESPONSE_DONE') {
-        activeResponses.current.delete(message.provider);
+        (native ? nativeResponses : activeResponses).current.delete(message.provider);
       }
     };
 
     let disposed = false;
-    let cleanupPull: (() => void) | undefined;
-    let cleanupUpdates: (() => void) | undefined;
-    let cleanupBridge: (() => void) | undefined;
-
-    void startBridgePull().then((cleanup) => {
-      if (disposed) cleanup();
-      else cleanupPull = cleanup;
-    });
-    void host.connections.get().then((snapshot) => {
-      if (disposed) return;
-      const mergedSnapshot = snapshot.map((state) => mergePullBridgeState(state, pullBridge.current.get(state.provider)));
-      for (const state of mergedSnapshot) recordEventLog(eventFromProviderState(state, 'snapshot'));
-      setStates((current) => ({
-        ...current,
-        ...Object.fromEntries(mergedSnapshot.map((state) => [state.provider, state])),
-      }));
-      setConnectionSnapshotLoaded(true);
-    });
-    void host.connections.onUpdate((state) => {
-      const merged = mergePullBridgeState(state, pullBridge.current.get(state.provider));
-      recordEventLog(eventFromProviderState(merged));
-      setStates((current) => ({ ...current, [state.provider]: merged }));
-    }).then((cleanup) => {
-      if (disposed) cleanup();
-      else cleanupUpdates = cleanup;
-    });
-    void host.bridge.onMessage(handleBridgeMessage).then((cleanup) => {
-      if (disposed) cleanup();
-      else cleanupBridge = cleanup;
+    const { initialize, dispose } = createConnectionStartup(setConnectionRetrying);
+    initialize(startBridgePull);
+    initialize(() => host.bridge.onMessage(handleBridgeMessage));
+    initialize(async () => {
+      // Listen before taking the snapshot so a change during recovery cannot be missed.
+      const updated = new Set<AIProvider>();
+      const cleanup = await host.connections.onUpdate((state) => {
+        if (disposed) return;
+        updated.add(state.provider);
+        const merged = mergePullBridgeState(state, pullBridge.current.get(state.provider));
+        recordEventLog(eventFromProviderState(merged));
+        setStates((current) => ({ ...current, [state.provider]: merged }));
+      });
+      if (!disposed) initialize(async () => {
+        updated.clear();
+        const snapshot = await host.connections.get();
+        if (disposed) return;
+        const mergedSnapshot = snapshot
+          .filter((state) => !updated.has(state.provider))
+          .map((state) => mergePullBridgeState(state, pullBridge.current.get(state.provider)));
+        for (const state of mergedSnapshot) recordEventLog(eventFromProviderState(state, 'snapshot'));
+        setStates((current) => ({
+          ...current,
+          ...Object.fromEntries(mergedSnapshot.map((state) => [state.provider, state])),
+        }));
+        setConnectionSnapshotLoaded(true);
+      });
+      return cleanup;
     });
     const cleanupTimeout = onStepTimeoutEvent((event) => {
       recordEventLog(eventFromStepTimeout(event));
@@ -1037,12 +1129,10 @@ export default function App() {
 
     return () => {
       disposed = true;
-      cleanupPull?.();
-      cleanupUpdates?.();
-      cleanupBridge?.();
+      dispose();
       cleanupTimeout();
     };
-  }, [setCenterSurfaceMode, setManualFocusLock]);
+  }, [finalizeInterruptedResponses, setCenterSurfaceMode, setManualFocusLock]);
 
   const handleTargetsChange = useCallback((nextTargets: AIProvider[]) => {
     setTargetSelection((current) => markFreeTargetsTouched(current, nextTargets));
@@ -1302,10 +1392,10 @@ export default function App() {
       setPresentation(next);
       await persistSettingsPatch({ presentation: next });
       if (presentationRef.current !== next) {
-        await host.settings.set(settingsRef.current);
+        await writeSettings(settingsRef.current);
       }
     },
-    [persistSettingsPatch],
+    [persistSettingsPatch, writeSettings],
   );
 
   const hideCenterSiblingsForTransition = useCallback(
@@ -1694,13 +1784,29 @@ export default function App() {
     if (centeredProvider && centerSurfaceRef.current === 'native') void driveCenteredProviderToStage(centeredProvider);
   }, [overlayGuardOpen, centeredProvider, driveCenteredProviderToStage]);
 
-  const executeSend = async (trimmed: string, preparedWorkflowTargets?: AIProvider[]) => {
-    if (!trimmed) return;
+  const appendWorkflowQuestion = useCallback((snapshot: Parameters<typeof snapshotQuestionMessage>[0]) => {
+    const message = snapshotQuestionMessage(snapshot);
+    // Keep accepted questions visible, but out of restored prompts until dispatch.
+    setMessages((current) => [...current, { ...message, final: false }]);
+  }, []);
+
+  const onSnapshotSaveFailed = useCallback((reason: 'too-large' | 'write-failed') => {
+    const key = reason === 'too-large' ? 'replay.saveTooLarge' : 'replay.saveFailed';
+    setShareNotice({ kind: 'error', text: translateKey(key, localeRef.current) });
+  }, []);
+
+  useEffect(() => onFirstDispatch(() => {
+    const snapshot = getCurrentSnapshot();
+    if (!snapshot) return;
+    const id = `user-${snapshot.snapshotId}`;
+    setMessages((current) => current.map((bubble) => bubble.id === id ? { ...bubble, final: true } : bubble));
+  }), []);
+
+  const executeSend = async (
+    trimmed: string, snapshotId: string, workflowTargets: AIProvider[] | undefined, skippedTargets: AIProvider[], isCurrent: () => boolean,
+    images: readonly string[],
+  ) => {
     const brainstorm = presetId === 'brainstorm';
-    const workflowTargets = mode === 'free' && !brainstorm
-      ? preparedWorkflowTargets ?? freeModeTargets(targets, statesRef.current)
-      : undefined;
-    if (workflowTargets?.length === 0) return;
     const previousWorkflowExecution = workflowExecutionTailRef.current;
     let releaseWorkflowExecution = () => {};
     workflowExecutionTailRef.current = new Promise<void>((resolve) => {
@@ -1708,27 +1814,26 @@ export default function App() {
     });
     await previousWorkflowExecution;
     try {
-      const workflowExecutionGeneration = workflowExecutionGenerationRef.current + 1;
-      workflowExecutionGenerationRef.current = workflowExecutionGeneration;
+      if (!isCurrent()) return;
       if (mode === 'free') {
         const brainstormRoles = brainstorm ? defaultRolesForPreset(mode, presetId, settingsRef.current.modeRoles) : undefined;
         autoFocusRunCandidate(brainstormRoles ? seatedProviders(brainstormRoles)[0] : workflowTargets?.[0]);
       }
       const replayContext =
-        replayContextSessionRef.current === activeSessionId ? buildConversationReplayContext(messages) : undefined;
-      setMessages((current) => [
-        ...current,
-        { id: createConversationMessageId('user'), role: 'user', content: trimmed, final: true },
-      ]);
-      setIsProcessing(processingAfterSend());
-      setProcessTrace(createProcessTrace(mode, workflowTargets ?? [], localeRef.current, presetId));
+        replayContextSessionRef.current?.sessionId === activeSessionId ? replayContextSessionRef.current : undefined;
+      setProcessTrace(createProcessTrace(mode, workflowTargets ?? [], localeRef.current, presetId, skippedTargets));
       const workflowStartedAt = Date.now();
       const snapshotSettings = settingsRef.current;
       const workflowRoles = defaultRolesForPreset(mode, presetId, snapshotSettings.modeRoles);
       recordEventLog(eventFromWorkflowStart(mode, trimmed.length, workflowTargets?.length));
+      // Set here rather than passed down: the images belong to the run, and every layer between
+      // this call and the send would otherwise carry a parameter it does nothing with.
+      setRunImages(images);
       const result = await runWorkflow({
+        isCurrent,
         text: trimmed,
-        context: replayContext,
+        context: replayContext?.context,
+        pendingContextProviders: replayContext?.pending,
         mode,
         presetId,
         roles: workflowRoles,
@@ -1736,13 +1841,17 @@ export default function App() {
         activeProviders: activeProvidersForStandby(snapshotSettings.standbyProvider),
         standbyProvider: snapshotSettings.standbyProvider,
         locale: localeRef.current,
+        snapshotId,
+        onSnapshotRecorded: (recordedId) => {
+          snapshotOriginRef.current = { snapshotId: recordedId, sessionId: activeSessionId, messageId: `user-${snapshotId}` };
+        },
         snapshotPersistence: snapshotSettings.snapshotPersistence,
+        onSnapshotSaveFailed,
         snapshotRedactionTier: snapshotSettings.snapshotRedactionTier,
         responseLanguagePolicy: createResponseLanguagePolicy(snapshotSettings.responseLanguage, localeRef.current),
       });
-      if (workflowExecutionGeneration !== workflowExecutionGenerationRef.current) return;
+      if (!isCurrent()) return;
       const blockedPreflight = preflightFromResult(mode, result, presetId);
-      if (result.ok) replayContextSessionRef.current = undefined;
       if (blockedPreflight) {
         recordEventLog(
           eventFromWorkflowPreflightBlocked(mode, blockedPreflight.result.unavailable.length + blockedPreflight.result.aliased.length),
@@ -1754,7 +1863,7 @@ export default function App() {
       setStepTimeout(undefined);
       setCheckpoint(undefined);
       setCheckpointDraft('');
-      activeResponses.current.clear();
+      finalizeInterruptedResponses();
       clearRunImages();
       setIsProcessing(processingAfterSettle());
     } finally {
@@ -1762,8 +1871,62 @@ export default function App() {
     }
   };
 
+  const prepareProviderSessions = async (participants: AIProvider[], isCurrent: () => boolean): Promise<boolean> => {
+    const providersToFreshen = pendingProviderSessionResets(
+      pendingProviderResetRef.current,
+      participants,
+      (provider) => statesRef.current[provider].webview === 'loaded',
+    );
+    if (providersToFreshen.length > 0) {
+      setWorkflowStatus(translate('input.preparingSession'));
+      try {
+        await ensureFreshProviderSessions(providersToFreshen, {
+          // The provider may start the new chat in-page now, keeping its document and bootId.
+          // Clearing the boot state there would re-deliver outbox entries already consumed.
+          resetBootState: resetProviderPullState,
+          newSession: (provider) => host.provider.newSession(provider),
+        });
+        if (!isCurrent()) return false;
+        for (const provider of providersToFreshen) pendingProviderResetRef.current.delete(provider);
+        // 重置後頁面重新導航，login 狀態要等下一輪 STATUS_REPORT 才回穩；
+        // 不等的話 fan-out 目標會被暫時性的 logged_out/blocked 誤過濾掉。
+        await waitForProvidersSendable(
+          providersToFreshen,
+          () => statesRef.current,
+          undefined,
+          undefined,
+          () => !isCurrent(),
+        );
+        if (!isCurrent()) return false;
+        setWorkflowStatus('');
+      } catch (reason) {
+        if (!isCurrent()) return false;
+        const resetError = reason instanceof ProviderSessionResetError ? reason : undefined;
+        for (const provider of resetError?.completedProviders ?? []) pendingProviderResetRef.current.delete(provider);
+        const failures = resetError?.failures ?? providersToFreshen.map((provider) => ({ provider, reason }));
+        for (const failure of failures) {
+          recordEventLog({
+            kind: 'workflow-error',
+            provider: failure.provider,
+            summary: `${AI_PROVIDERS[failure.provider].name} session restore reset failed`,
+            detail: { failure: failure.reason instanceof Error ? failure.reason.message : String(failure.reason) },
+          });
+        }
+        setWorkflowStatus(translate('input.sessionResetFailed'));
+        setIsProcessing(false);
+        return false;
+      }
+    }
+
+    return true;
+  };
+
   const send = async (trimmed: string, images: readonly string[] = []): Promise<boolean> => {
-    if (!trimmed && images.length === 0) return false;
+    if ((!trimmed && images.length === 0) || currentSessionRef.current !== activeSessionId) return false;
+    // Claim the controls before any reset, preflight or previous run can settle.
+    const generation = ++workflowExecutionGenerationRef.current;
+    const isCurrent = () => generation === workflowExecutionGenerationRef.current && currentSessionRef.current === activeSessionId;
+    setIsProcessing(processingAfterSend());
     const brainstorm = presetId === 'brainstorm';
     const serialMode = isSerialMode(mode) ? mode as Exclude<ChatMode, 'free'> : undefined;
     const modeRoles = settingsRef.current.modeRoles;
@@ -1783,54 +1946,7 @@ export default function App() {
         ) ?? []
       : freeModeTargets(targets, statesRef.current);
 
-    const providersToFreshen = pendingProviderSessionResets(
-      pendingProviderResetRef.current,
-      participants,
-      (provider) => statesRef.current[provider].webview === 'loaded',
-    );
-    if (providersToFreshen.length > 0) {
-      const resetAttempt = ++providerSessionResetAttemptRef.current;
-      setIsProcessing(processingAfterSend());
-      setWorkflowStatus(translate('input.preparingSession'));
-      try {
-        await ensureFreshProviderSessions(providersToFreshen, {
-          // The provider may start the new chat in-page now, keeping its document and bootId.
-          // Clearing the boot state there would re-deliver outbox entries already consumed.
-          resetBootState: resetProviderPullState,
-          newSession: (provider) => host.provider.newSession(provider),
-        });
-        if (providerSessionResetAttemptRef.current !== resetAttempt) return false;
-        for (const provider of providersToFreshen) pendingProviderResetRef.current.delete(provider);
-        // 重置後頁面重新導航，login 狀態要等下一輪 STATUS_REPORT 才回穩；
-        // 不等的話 fan-out 目標會被暫時性的 logged_out/blocked 誤過濾掉。
-        await waitForProvidersSendable(
-          providersToFreshen,
-          () => statesRef.current,
-          undefined,
-          undefined,
-          () => providerSessionResetAttemptRef.current !== resetAttempt,
-        );
-        if (providerSessionResetAttemptRef.current !== resetAttempt) return false;
-        setWorkflowStatus('');
-      } catch (reason) {
-        const resetError = reason instanceof ProviderSessionResetError ? reason : undefined;
-        for (const provider of resetError?.completedProviders ?? []) pendingProviderResetRef.current.delete(provider);
-        const failures = resetError?.failures ?? providersToFreshen.map((provider) => ({ provider, reason }));
-        for (const failure of failures) {
-          recordEventLog({
-            kind: 'workflow-error',
-            provider: failure.provider,
-            summary: `${AI_PROVIDERS[failure.provider].name} session restore reset failed`,
-            detail: { failure: failure.reason instanceof Error ? failure.reason.message : String(failure.reason) },
-          });
-        }
-        if (providerSessionResetAttemptRef.current === resetAttempt) {
-          setWorkflowStatus(translate('input.sessionResetFailed'));
-          setIsProcessing(false);
-        }
-        return false;
-      }
-    }
+    if (!(await prepareProviderSessions(participants, isCurrent)) || !isCurrent()) return false;
 
     const serialGraph = brainstorm ? workflowGraphs.brainstorm : serialMode ? workflowGraphs[serialMode] : undefined;
     if (serialGraph) {
@@ -1841,6 +1957,7 @@ export default function App() {
           activeProvidersForStandby(settingsRef.current.standbyProvider),
           settingsRef.current.standbyProvider,
         );
+        if (!isCurrent()) return false;
         if (!result.ok) {
           recordEventLog(eventFromWorkflowPreflightBlocked(mode, result.unavailable.length + result.aliased.length));
           setPreflight({ mode: brainstorm ? 'brainstorm' : serialMode!, result });
@@ -1848,23 +1965,31 @@ export default function App() {
           return false;
         }
       } catch {
+        if (!isCurrent()) return false;
         setWorkflowStatus(translate('input.sendFailed'));
         setIsProcessing(false);
         return false;
       }
     }
 
-    const workflowTargets = serialGraph ? undefined : freeModeTargets(targets, statesRef.current);
+    // A selected provider can become ready while another provider resets.
+    // Leave it pending for its own reset before sharing this conversation.
+    const readyTargets = serialGraph ? undefined : freeModeTargets(targets, statesRef.current);
+    const skippedTargets = readyTargets?.filter((provider) => pendingProviderResetRef.current.has(provider)) ?? [];
+    const workflowTargets = readyTargets?.filter((provider) => !skippedTargets.includes(provider));
     if (workflowTargets?.length === 0) {
+      if (skippedTargets.length) setProcessTrace(createProcessTrace(mode, [], localeRef.current, presetId, skippedTargets));
       setWorkflowStatus(translate('input.sendFailed'));
       setIsProcessing(false);
       return false;
     }
 
-    // Set here rather than passed down: the images belong to the run, and every layer between
-    // this call and the send would otherwise carry a parameter it does nothing with.
-    setRunImages(images);
-    void executeSend(trimmed, workflowTargets);
+    // Save the finished turn on its own first: a follow-up that exceeds the quota must not cost it its place.
+    pendingConversationSave.current?.();
+    // The composer clears on acceptance, even if Stop cancels this send in the queue.
+    const snapshotId = createLinkedSnapshotId();
+    appendWorkflowQuestion({ snapshotId, userQuestion: { text: trimmed } });
+    void executeSend(trimmed, snapshotId, workflowTargets, skippedTargets, isCurrent, images);
     return true;
   };
 
@@ -1879,6 +2004,7 @@ export default function App() {
       kind: 'stored',
       snapshotId: sessionCheckpointNotice.replaySnapshot.id,
       info: sessionCheckpointNotice.replaySnapshot,
+      checkpoint: sessionCheckpointNotice.checkpoint,
     };
     setReplayDrawerOpen(true);
     setSessionCheckpointReplayBusy(true);
@@ -1891,7 +2017,7 @@ export default function App() {
   }, [sessionCheckpointNotice]);
 
   const cancelWorkflow = useCallback(() => {
-    providerSessionResetAttemptRef.current += 1;
+    workflowExecutionGenerationRef.current += 1;
     publishBridgeMessage({ v: 1, action: 'CANCEL_WORKFLOW', transport: 'local' });
     setManualFocusLock(undefined);
     setIsProcessing(false);
@@ -1899,10 +2025,10 @@ export default function App() {
     setStepTimeout(undefined);
     setCheckpoint(undefined);
     setCheckpointDraft('');
-    activeResponses.current.clear();
+    finalizeInterruptedResponses();
     clearRunImages();
     setProcessTrace((current) => (current ? settleProcessTrace(current) : current));
-  }, [setManualFocusLock]);
+  }, [finalizeInterruptedResponses, setManualFocusLock]);
 
   const startNewConversation = useCallback(() => {
     if (isProcessing) cancelWorkflow();
@@ -1915,7 +2041,9 @@ export default function App() {
       presetId: conversationPresetId(presetId, mode),
       now,
     });
-    setSessions(persistConversationSessions(transition.sessions));
+    pendingConversationSave.current = undefined; // The transition already archives the outgoing turn.
+    setSessions(persistConversationSessions(transition.sessions, transition.active.id));
+    currentSessionRef.current = transition.active.id;
     setActiveSessionId(transition.active.id);
     replayContextSessionRef.current = undefined;
     setMessages([]);
@@ -1928,6 +2056,7 @@ export default function App() {
     setStageExpand('none');
     setTargetSelection({ targets: [...activeProviders], defaultsInitialized: true, userTouched: false });
     activeResponses.current.clear();
+    nativeResponses.current.clear();
     const providersToClear = activeProviders.filter((provider) => statesRef.current[provider].webview === 'loaded');
     pendingProviderResetRef.current = new Set(providersToClear);
     // Clear the provider panes now instead of at the next send. They stay in the pending set
@@ -2000,8 +2129,10 @@ export default function App() {
   const selectConversationSession = useCallback(
     (session: ConversationSession) => {
       if (isProcessing || session.id === activeSessionId) return;
+      pendingConversationSave.current?.([session.id]);
+      currentSessionRef.current = session.id;
       setActiveSessionId(session.id);
-      replayContextSessionRef.current = session.messages.length > 0 ? session.id : undefined;
+      replayContextSessionRef.current = restoredContext(session);
       setMessages(bubblesFromSession(session));
       setMode(session.mode);
       setPresetId(session.presetId ?? session.mode);
@@ -2011,6 +2142,7 @@ export default function App() {
       setReplayDrawerOpen(false);
       setTargetSelection({ targets: [...activeProviders], defaultsInitialized: true, userTouched: false });
       activeResponses.current.clear();
+      nativeResponses.current.clear();
       // 切換歷史只換本地畫面，保留 provider webview 原連線（不重連）讓使用者能繼續瀏覽；
       // 遠端 thread 仍屬於前一個 session，真正送出前 executeSend 會先建立乾淨 provider session。
       pendingProviderResetRef.current = new Set(
@@ -2025,13 +2157,14 @@ export default function App() {
       if (isProcessing) return;
       const remaining = removeConversationSession(sessions, session.id);
       if (session.id !== activeSessionId) {
-        setSessions(persistConversationSessions(remaining));
+        setSessions(persistConversationSessions(remaining, activeSessionId));
         return;
       }
 
+      pendingConversationSave.current = undefined; // Do not restore the deleted conversation.
       const nextActive = remaining[0] ?? createConversationSession();
       const next = upsertConversationSession(remaining, nextActive);
-      setSessions(persistConversationSessions(next));
+      setSessions(persistConversationSessions(next, nextActive.id));
       selectConversationSession(nextActive);
     },
     [activeSessionId, isProcessing, selectConversationSession, sessions],
@@ -2042,7 +2175,7 @@ export default function App() {
   const conversationDocument = async (format: 'md' | 'html') => {
     const now = new Date();
     const appVersion = await getRuntimeAppVersion();
-    const snapshot = matchingSnapshotForConversation(messages, getLastSnapshot());
+    const snapshot = matchingSnapshotForConversation(messages, getLastSnapshot(), activeSessionId, snapshotOriginRef.current);
     const exportPreset =
       presetId === 'brainstorm'
         ? {
@@ -2100,7 +2233,7 @@ export default function App() {
   // and runs with no argument.
   const runCustomAction = async (action: CustomAction) => {
     if (sharing) return;
-    const snapshot = action.payload === 'run' ? matchingSnapshotForConversation(messages, getLastSnapshot()) : undefined;
+    const snapshot = action.payload === 'run' ? matchingSnapshotForConversation(messages, getLastSnapshot(), activeSessionId, snapshotOriginRef.current) : undefined;
     const runId = action.payload === 'run' ? (snapshot?.snapshotId ?? storedRunId) : undefined;
     if (action.payload === 'run' && !runId) {
       setShareNotice({ kind: 'error', text: translateKey('archive.noSnapshot', localeRef.current) });
@@ -2161,7 +2294,7 @@ export default function App() {
       setReportBusy(true);
       try {
         const raw = await host.adapter.reportBroken(provider);
-        const digest = JSON.parse(raw) as ReportDigest;
+        const digest = parseReportDigest(raw, provider);
         setReportPreview({ provider, digest, body: formatReportBody(digest) });
       } finally {
         setReportBusy(false);
@@ -2300,16 +2433,47 @@ export default function App() {
   );
 
   const persistReplaySnapshot = useCallback((snapshot: ExecutionSnapshot) => {
+    snapshotOriginRef.current = {
+      snapshotId: snapshot.snapshotId,
+      sessionId: activeSessionId,
+      messageId: snapshotQuestionMessage(snapshot).id,
+    };
     const snapshotSettings = settingsRef.current;
     return persistSnapshotIfEnabled(snapshot, {
       enabled: snapshotSettings.snapshotPersistence,
       tier: snapshotSettings.snapshotRedactionTier,
+      onFailure: onSnapshotSaveFailed,
     });
+  }, [activeSessionId, onSnapshotSaveFailed]);
+
+  const startReplayPreparation = useCallback(() => {
+    const generation = ++workflowExecutionGenerationRef.current;
+    setIsProcessing(processingAfterSend());
+    return () => {
+      // A validated replay takes its own generation at graph start.
+      if (generation === workflowExecutionGenerationRef.current) setIsProcessing(processingAfterSettle());
+    };
   }, []);
+
+  const prepareReplay: PrepareReplay = async (snapshot, question, participants) => {
+    const generation = workflowExecutionGenerationRef.current;
+    const isCurrent = () => generation === workflowExecutionGenerationRef.current && currentSessionRef.current === activeSessionId;
+    const matches = await matchesReplayConversation(snapshot, question, activeSessionId, messages, sessions, participants);
+    if (!matches || !isCurrent()) return 'wrong-conversation';
+    if (!(await prepareProviderSessions(participants, isCurrent))) return 'reset-failed';
+    if (!isCurrent()) return 'wrong-conversation';
+    if (participants.some((provider) => !isSendable(statesRef.current[provider]))) {
+      setIsProcessing(false);
+      return 'reset-failed';
+    }
+    activeResponses.current.clear();
+    return undefined;
+  };
 
   const prepareReplayTrace = useCallback((plan: ReplayPlan) => {
     const replayMode = modeFromReplayPlan(plan);
     if (!replayMode) return;
+    replayExecutionGenerationRef.current = ++workflowExecutionGenerationRef.current;
     const replayTargets = replayMode === 'free' ? plan.targets ?? [] : [];
     const replayPreset = plan.graph?.id === 'brainstorm' ? 'brainstorm' : undefined;
     setProcessTrace(createProcessTrace(replayMode, replayTargets, localeRef.current, replayPreset));
@@ -2318,10 +2482,17 @@ export default function App() {
   }, []);
 
   const settleReplayTrace = useCallback(() => {
+    // Status can clear before snapshot persistence finishes. A subsequent
+    // send owns the controls as soon as it starts preparing.
+    if (replayExecutionGenerationRef.current !== workflowExecutionGenerationRef.current) return;
+    replayExecutionGenerationRef.current = undefined;
+    setWorkflowStatus('');
+    finalizeInterruptedResponses();
+    setProcessTrace((current) => (current ? settleProcessTrace(current) : current));
     setManualFocusLock(undefined);
     setStepTimeout(undefined);
     setIsProcessing(processingAfterSettle());
-  }, [setManualFocusLock]);
+  }, [finalizeInterruptedResponses, setManualFocusLock]);
 
   const layoutWidth = gridRef.current?.getBoundingClientRect().width ?? (typeof window === 'undefined' ? 1280 : window.innerWidth);
   const focusPaneMaxWidth = Math.max(
@@ -2548,6 +2719,7 @@ export default function App() {
               onFocusScroll={handleFocusPaneScroll}
               reportProvider={reportProvider}
               reportBusy={reportBusy}
+              onMoreMenuOpenChange={setMoreMenuOpen}
               processTrace={processTrace}
               stepTimeout={stepTimeout}
               onStepTimeoutClose={() => setStepTimeout(undefined)}
@@ -2659,7 +2831,7 @@ export default function App() {
                   // beats letting the press fail.
                   const missingRun =
                     action.payload === 'run' &&
-                    !matchingSnapshotForConversation(messages, getLastSnapshot()) &&
+                    !matchingSnapshotForConversation(messages, getLastSnapshot(), activeSessionId, snapshotOriginRef.current) &&
                     !storedRunId;
                   return (
                     <button
@@ -2713,6 +2885,10 @@ export default function App() {
               locale={locale}
               responseLanguagePolicy={createResponseLanguagePolicy(appSettings.responseLanguage, locale)}
               activeProviders={activeProviders}
+              processing={isProcessing}
+              onReplayPreparing={startReplayPreparation}
+              prepareReplay={prepareReplay}
+              onSnapshotStart={appendWorkflowQuestion}
               onReplayWillRun={prepareReplayTrace}
               onReplaySettled={settleReplayTrace}
               onSnapshotComplete={persistReplaySnapshot}
@@ -2764,6 +2940,16 @@ export default function App() {
               </div>
             </div>
           ) : null}
+          {connectionRetrying ? (
+            <div role="alert" className="mt-3 border border-amber-500 px-3 py-2 text-xs">
+              {translate('connection.retrying')}
+            </div>
+          ) : null}
+          {!historySaved ? (
+            <div role="alert" className="mt-3 border border-amber-500 px-3 py-2 text-xs">
+              {translate('conversation.saveFailed')}
+            </div>
+          ) : null}
           {shareNotice ? (
             <div
               role={shareNotice.kind === 'error' ? 'alert' : 'status'}
@@ -2783,7 +2969,7 @@ export default function App() {
           ) : null}
           {adapterNotice ? (
             <div role={adapterNotice.kind.endsWith('failed') ? 'alert' : 'status'} className={`mt-3 border px-3 py-2 text-xs ${adapterNoticeClass(adapterNotice.kind)}`}>
-              {adapterNoticeText(adapterNotice)}
+              {adapterNoticeText(adapterNotice, locale)}
             </div>
           ) : null}
           {/* The drawer takes over this column: leaving the transcript and the composer under it
@@ -2869,8 +3055,12 @@ function adapterNoticeClass(kind: string): string {
   return 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200';
 }
 
-function adapterNoticeText(notice: AdapterNotice): string {
+function adapterNoticeText(notice: AdapterNotice, locale: Locale): string {
   const provider = notice.provider in AI_PROVIDERS ? AI_PROVIDERS[notice.provider as AIProvider].name : notice.provider;
+  if (notice.kind === 'cache-failed') return `${provider}: ${translateKey('provider.adapterCacheFailed', locale)}`;
+  if (notice.kind === 'push-failed') return `${provider}: ${translateKey('provider.adapterPushFailed', locale)}`;
+  if (notice.kind === 'validation-failed') return `${provider}: ${translateKey('provider.adapterValidationFailed', locale)}`;
+  if (notice.kind === 'fetch-failed') return `${provider}: ${translateKey('provider.adapterFetchFailed', locale)}`;
   if (notice.kind === 'updated' || notice.kind === 'downgraded') {
     const version = notice.version != null ? ` to v${notice.version}` : '';
     return `${provider} adapter ${notice.kind}${version}.`;

@@ -155,6 +155,7 @@ export type TextCondition =
 export interface ExecuteGraphParams {
   text: string;
   context?: string;
+  pendingContextProviders?: Set<AIProvider>;
   roles?: ModeRoles | Partial<Record<RoleKey, SeatProvider>>;
   /** Role → the provider it was configured with, for roles the standby took over at preflight. */
   substitutions?: Record<RoleKey, AIProvider>;

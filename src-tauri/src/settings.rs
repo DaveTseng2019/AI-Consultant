@@ -1,5 +1,6 @@
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde_json::{Map, Value};
@@ -7,7 +8,10 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const SETTINGS_CAP: usize = 1024 * 1024;
 static PROVIDER_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+// Accessed under the provider lifecycle lock by settings_get and settings_set.
+static SETTINGS_FELL_BACK: AtomicBool = AtomicBool::new(false);
 const DEFAULT_LANGUAGE: &str = "system";
 const LANGUAGES: &[&str] = &["system", "en", "zh-TW", "ja", "de"];
 const DEFAULT_RESPONSE_LANGUAGE: &str = "auto";
@@ -82,10 +86,43 @@ pub async fn app_version_label(app: AppHandle) -> String {
     local_build_stamp().unwrap_or_else(|| app.package_info().version.to_string())
 }
 
+fn size_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "local JSON file exceeds size limit",
+    )
+}
+
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> io::Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(size_error());
+    }
+    // Metadata alone cannot bound a file that grows or is replaced during the read.
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > limit {
+        return Err(size_error());
+    }
+    Ok(text)
+}
+
+pub(crate) fn check_write_size(bytes: &[u8], limit: usize) -> Result<(), String> {
+    if bytes.len() > limit {
+        return Err(size_error().to_string());
+    }
+    Ok(())
+}
+
 pub fn read_settings(path: &Path) -> Result<Value, String> {
-    match std::fs::read_to_string(path) {
+    match read_bounded(path, SETTINGS_CAP) {
+        // A blank file configures nothing and holds nothing to keep, like a missing one.
         Ok(content) if content.trim().is_empty() => Ok(Value::Object(Map::new())),
-        Ok(content) => serde_json::from_str(&content).map_err(|error| error.to_string()),
+        Ok(content) => serde_json::from_str::<Map<String, Value>>(&content)
+            .map(Value::Object)
+            .map_err(|error| error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
         Err(error) => Err(error.to_string()),
     }
@@ -104,7 +141,9 @@ fn serialized_settings(settings: &Value) -> Result<Vec<u8>, String> {
         map.remove("installed");
     }
 
-    serde_json::to_vec_pretty(&persisted).map_err(|error| error.to_string())
+    let bytes = serde_json::to_vec_pretty(&persisted).map_err(|error| error.to_string())?;
+    check_write_size(&bytes, SETTINGS_CAP)?;
+    Ok(bytes)
 }
 
 pub fn normalize_settings_value(settings: Value) -> Value {
@@ -428,8 +467,11 @@ pub(crate) fn ensure_provider_active_locked(app: &AppHandle, provider: &str) -> 
     ensure_provider_active_value(&settings, provider)
 }
 
-fn read_settings_for_provider_guard(path: &Path) -> Value {
-    read_settings(path).unwrap_or_else(|_| Value::Object(Map::new()))
+fn read_settings_for_provider_guard(path: &Path, fell_back: &AtomicBool) -> Value {
+    read_settings(path).unwrap_or_else(|_| {
+        fell_back.store(true, Ordering::Relaxed);
+        Value::Object(Map::new())
+    })
 }
 
 fn normalize_presentation_value(value: Option<&Value>) -> Value {
@@ -535,7 +577,8 @@ fn replace_file(tmp_path: &Path, path: &Path) -> Result<(), String> {
 pub async fn settings_get(app: AppHandle) -> Result<serde_json::Value, String> {
     let _lifecycle_guard = lock_provider_lifecycle()?;
     let path = settings_path(&app)?;
-    let mut settings = normalize_settings_value(read_settings_for_provider_guard(&path));
+    let mut settings =
+        normalize_settings_value(read_settings_for_provider_guard(&path, &SETTINGS_FELL_BACK));
     if let Value::Object(map) = &mut settings {
         map.insert(
             "portable".to_string(),
@@ -553,31 +596,110 @@ pub async fn settings_get(app: AppHandle) -> Result<serde_json::Value, String> {
 pub async fn settings_set(app: AppHandle, settings: serde_json::Value) -> Result<(), String> {
     let _lifecycle_guard = lock_provider_lifecycle()?;
     let path = settings_path(&app)?;
-    let previous = read_settings(&path).unwrap_or_else(|_| Value::Object(Map::new()));
-    let settings = normalize_settings_value(settings);
+    save_settings(
+        &path,
+        &SETTINGS_FELL_BACK,
+        settings,
+        |source, allow_downgrade| {
+            crate::adapters::change_source(app.clone(), source, allow_downgrade)
+        },
+    )
+}
+
+fn save_settings(
+    path: &Path,
+    fell_back: &AtomicBool,
+    settings: Value,
+    refresh: impl FnOnce(crate::adapters::AdapterSource, bool),
+) -> Result<(), String> {
+    let previous = read_settings(path);
+    // The UI may still be saving defaults even if the file is readable again.
+    let repair = previous.is_err() || fell_back.load(Ordering::Relaxed);
+    let previous = previous.unwrap_or_else(|_| Value::Object(Map::new()));
+    let mut settings = normalize_settings_value(settings);
+    // The current settings form does not edit the legacy adapter channel.
+    if settings.get("adapterChannel").is_none() {
+        if let Some(channel) = previous.get("adapterChannel").and_then(Value::as_str) {
+            settings["adapterChannel"] = Value::String(channel.to_string());
+        }
+    }
     let bytes = serialized_settings(&settings)?;
-    write_atomic(&path, &bytes)?;
-    let changed = |key: &str| {
-        previous.get(key).and_then(|value| value.as_str())
-            != settings.get(key).and_then(|value| value.as_str())
-    };
-    if changed("adapterBaseUrl") || changed("adapterChannel") {
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            crate::adapters::refresh_all_adapters(handle, true).await;
-        });
+    // Prepare the complete write first. A backup of the file being repaired is staged only when the
+    // replacement is ready to happen.
+    let mut staged = None;
+    let result = write_atomic_before_replace(path, &bytes, || {
+        if repair {
+            // Judge the file that is about to be replaced: it may have changed since the read
+            // above. One that reads as blank or empty holds nothing to keep.
+            let current = read_settings(path);
+            if !current.is_ok_and(|value| value.as_object().is_some_and(Map::is_empty)) {
+                staged = Some(stage_backup(path, |from, to| std::fs::hard_link(from, to))?);
+            }
+        }
+        Ok(())
+    });
+    if let Some(backup) = staged {
+        if result.is_ok() {
+            rotate_backup(path, &backup);
+        } else {
+            // Replacement failed. The original remains in place.
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    result?;
+    fell_back.store(false, Ordering::Relaxed);
+    let changed = !repair && adapter_source_changed(&previous, &settings);
+    if repair || changed {
+        refresh(
+            crate::adapters::AdapterSource::from_settings(&settings),
+            changed,
+        );
     }
     Ok(())
 }
 
-pub(crate) fn adapter_base_url(app: &AppHandle) -> Result<Option<String>, String> {
-    let settings = read_settings(&settings_path(app)?)?;
-    Ok(settings
-        .get("adapterBaseUrl")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string))
+// Stage before replacement, rotate only after it succeeds. Never rename the
+// live settings out of the way, even when the volume cannot create links.
+fn stage_backup(
+    path: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<PathBuf, String> {
+    for generation in 4..=9 {
+        let dest = path.with_extension(format!("json.unreadable-{generation}"));
+        if link(path, &dest).is_ok() {
+            return Ok(dest);
+        }
+        let mut output = match std::fs::File::create_new(&dest) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let copied = std::fs::File::open(path)
+            .and_then(|input| io::copy(&mut input.take(SETTINGS_CAP as u64 + 1), &mut output));
+        drop(output);
+        if matches!(copied, Ok(bytes) if bytes <= SETTINGS_CAP as u64) {
+            return Ok(dest);
+        }
+        let _ = std::fs::remove_file(dest);
+        break;
+    }
+    Err("Could not back up existing settings. The original file was kept.".into())
+}
+
+fn rotate_backup(path: &Path, staged: &Path) {
+    let backup = |generation| path.with_extension(format!("json.unreadable-{generation}"));
+    for generation in (1..3).rev() {
+        let from = backup(generation);
+        if from.is_file() && std::fs::rename(from, backup(generation + 1)).is_err() {
+            return; // Keep the new backup in its spare slot.
+        }
+    }
+    let _ = std::fs::rename(staged, backup(1));
+}
+
+fn adapter_source_changed(previous: &Value, settings: &Value) -> bool {
+    crate::adapters::AdapterSource::from_settings(previous)
+        != crate::adapters::AdapterSource::from_settings(settings)
 }
 
 #[tauri::command]
@@ -1206,6 +1328,7 @@ fn start_portable_update(_url: &str, _dest: &Path, _exe_name: &str) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    use super::adapter_source_changed;
     use super::{
         active_providers_for_settings, build_stamp_from_json, ensure_provider_active_value,
         is_release_asset_url, is_release_installer_url, normalize_settings_value, read_settings,
@@ -1284,6 +1407,31 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_saves_do_not_authorize_downgrades() {
+        let missing = serde_json::json!({});
+        for base in [
+            "",
+            "  ",
+            "https://raw.githubusercontent.com/DaveTseng2019/AI-Consultant/main/adapters/",
+        ] {
+            assert!(!adapter_source_changed(
+                &missing,
+                &serde_json::json!({"adapterBaseUrl": base, "language":"ja"})
+            ));
+        }
+        let custom = serde_json::json!({"adapterBaseUrl":"https://mirror.test/a"});
+        assert!(!adapter_source_changed(
+            &custom,
+            &serde_json::json!({"adapterBaseUrl":" https://MIRROR.test:443/a/// "})
+        ));
+        assert!(adapter_source_changed(&custom, &missing));
+        assert!(adapter_source_changed(
+            &missing,
+            &serde_json::json!({"adapterChannel":"test"})
+        ));
+    }
+
+    #[test]
     fn write_then_read_round_trips_non_trivial_blob() {
         let path = unique_path("roundtrip");
         let blob = json!({
@@ -1309,6 +1457,281 @@ mod tests {
     }
 
     #[test]
+    fn oversized_settings_are_rejected_before_replacement() {
+        let path = unique_path("oversized");
+        let settings = json!({"extra":"x".repeat(super::SETTINGS_CAP)});
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let result = read_settings(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+        assert!(super::serialized_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn repairing_settings_preserves_original_bytes_and_limits_backups() {
+        let dir = unique_path("repair");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut large = br#"{"standbyProvider":"grok"}"#.to_vec();
+        large.resize(super::SETTINGS_CAP + 1, b' ');
+        let fell_back = super::AtomicBool::new(false);
+        for original in [&large[..], b"{broken", b"[]", b"null"] {
+            std::fs::write(&path, original).unwrap();
+            assert_eq!(
+                read_settings_for_provider_guard(&path, &fell_back),
+                json!({})
+            );
+            super::save_settings(&path, &fell_back, json!({}), |_, _| {}).unwrap();
+            assert_eq!(read_settings(&path).unwrap()["standbyProvider"], "meta");
+            assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.unreadable-")
+                    && std::fs::read(entry.path()).unwrap() == original
+            }));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        // A blank file is not damage: no backup and no adapter refresh restart.
+        std::fs::write(&path, "  \n").unwrap();
+        assert_eq!(read_settings(&path).unwrap(), json!({}));
+        assert_eq!(
+            read_settings_for_provider_guard(&path, &fell_back),
+            json!({})
+        );
+        super::save_settings(&path, &fell_back, json!({}), |_, _| {
+            panic!("a blank settings file is not a repair")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        for generation in 1..=3 {
+            let backup = path.with_extension(format!("json.unreadable-{generation}"));
+            assert_ne!(std::fs::read(backup).unwrap(), b"  \n");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_fallback_preserves_recovered_settings_until_the_first_successful_save() {
+        let dir = unique_path("startup-fallback");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{broken").unwrap();
+        let fell_back = super::AtomicBool::new(false);
+        let mut defaults =
+            normalize_settings_value(read_settings_for_provider_guard(&path, &fell_back));
+        defaults["focusPaneWidth"] = json!(650);
+
+        let original = br#"{"language":"ja","adapterBaseUrl":"https://mirror.test/adapters"}"#;
+        std::fs::write(&path, original).unwrap();
+        // Upstream fails this save through the standby close, which this app does not do. Occupying
+        // every spare backup slot makes the repair save fail instead.
+        let spare = |generation| path.with_extension(format!("json.unreadable-{generation}"));
+        for generation in 4..=9 {
+            std::fs::write(spare(generation), b"occupied").unwrap();
+        }
+        assert!(
+            super::save_settings(&path, &fell_back, defaults.clone(), |_, _| panic!(
+                "failed save must not refresh"
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        for generation in 4..=9 {
+            std::fs::remove_file(spare(generation)).unwrap();
+        }
+
+        let mut permissions = Vec::new();
+        for settings in [defaults.clone(), defaults, read_settings(&path).unwrap()] {
+            super::save_settings(&path, &fell_back, settings, |_, allow_downgrade| {
+                permissions.push(allow_downgrade)
+            })
+            .unwrap();
+        }
+        assert_eq!(permissions, [false, true]);
+        assert_eq!(
+            std::fs::read(path.with_extension("json.unreadable-1")).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_fallback_does_not_rotate_backups_for_a_blank_settings_file() {
+        let dir = unique_path("blank-fallback");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = |generation| path.with_extension(format!("json.unreadable-{generation}"));
+        for generation in 1..=3 {
+            std::fs::write(backup(generation), format!("backup {generation}")).unwrap();
+        }
+        // The start-up read failed, but the file now reads as blank.
+        std::fs::write(&path, "  \n").unwrap();
+        let fell_back = super::AtomicBool::new(true);
+        let mut permissions = Vec::new();
+        super::save_settings(&path, &fell_back, json!({}), |_, allow_downgrade| {
+            permissions.push(allow_downgrade)
+        })
+        .unwrap();
+        assert_eq!(permissions, [false]);
+        for generation in 1..=3 {
+            assert_eq!(
+                std::fs::read_to_string(backup(generation)).unwrap(),
+                format!("backup {generation}")
+            );
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_restored_while_a_repair_save_is_under_way_are_backed_up() {
+        let dir = unique_path("restored-during-save");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let restored = br#"{"language":"ja"}"#;
+        let fell_back = super::AtomicBool::new(true);
+        // The damaged file was replaced by a good one after the start-up fallback. Upstream restores
+        // it from inside the standby close, a hook this app does not have, so it arrives before the
+        // save here.
+        std::fs::write(&path, restored).unwrap();
+        super::save_settings(&path, &fell_back, json!({}), |_, _| {}).unwrap();
+        assert_eq!(
+            std::fs::read(path.with_extension("json.unreadable-1")).unwrap(),
+            restored
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn no_links(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[test]
+    fn staging_without_links_never_moves_the_original_or_rotates_an_older_backup() {
+        let dir = unique_path("no-links");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let first = path.with_extension("json.unreadable-1");
+        std::fs::write(&first, b"prior").unwrap();
+        std::fs::write(&path, b"{broken").unwrap();
+        let staged = super::stage_backup(&path, no_links).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"{broken");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        assert_eq!(std::fs::read(&first).unwrap(), b"prior");
+        // If the replacement never happens, no generation is lost.
+        std::fs::remove_file(staged).unwrap();
+        let large = vec![42; super::SETTINGS_CAP + 1];
+        std::fs::write(&path, &large).unwrap();
+        assert!(super::stage_backup(&path, no_links).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), large);
+        assert_eq!(std::fs::read(&first).unwrap(), b"prior");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_repair_uses_a_free_backup_and_preserves_the_original_if_full() {
+        let dir = unique_path("occupied-backups");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = |generation| path.with_extension(format!("json.unreadable-{generation}"));
+        for generation in 1..=3 {
+            std::fs::create_dir(backup(generation)).unwrap();
+            std::fs::write(backup(generation).join("keep"), "occupied").unwrap();
+        }
+        std::fs::write(&path, b"{broken").unwrap();
+        super::save_settings(&path, &Default::default(), json!({}), |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(backup(4)).unwrap(), b"{broken");
+        assert_eq!(read_settings(&path).unwrap()["standbyProvider"], "meta");
+
+        for generation in 5..=9 {
+            std::fs::write(backup(generation), b"older").unwrap();
+        }
+        std::fs::write(&path, b"{broken again").unwrap();
+        assert!(super::save_settings(&path, &Default::default(), json!({}), |_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken again");
+        assert_eq!(std::fs::read(backup(4)).unwrap(), b"{broken");
+        for generation in 5..=9 {
+            assert_eq!(std::fs::read(backup(generation)).unwrap(), b"older");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_rotation_does_not_overwrite_an_earlier_backup() {
+        let dir = unique_path("blocked-rotation");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = |generation| path.with_extension(format!("json.unreadable-{generation}"));
+        std::fs::write(backup(1), b"first").unwrap();
+        std::fs::write(backup(2), b"second").unwrap();
+        std::fs::create_dir(backup(3)).unwrap();
+        std::fs::write(&path, b"{broken").unwrap();
+        super::save_settings(&path, &Default::default(), json!({}), |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(backup(1)).unwrap(), b"first");
+        assert_eq!(std::fs::read(backup(2)).unwrap(), b"second");
+        assert_eq!(std::fs::read(backup(4)).unwrap(), b"{broken");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repairing_settings_restarts_refresh_once_without_authorizing_downgrades() {
+        let path = unique_path("restart-refresh");
+        std::fs::write(&path, "{broken").unwrap();
+        let mut refreshes = Vec::new();
+        for _ in 0..2 {
+            super::save_settings(
+                &path,
+                &Default::default(),
+                json!({}),
+                |source, allow_downgrade| {
+                    refreshes.push((source, allow_downgrade));
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            refreshes,
+            [(
+                crate::adapters::AdapterSource::from_settings(&json!({})),
+                false
+            )]
+        );
+        std::fs::remove_file(path.with_extension("json.unreadable-1")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn repairing_settings_with_a_custom_mirror_is_not_a_verified_source_change() {
+        use crate::adapters::AdapterSource;
+
+        let path = unique_path("repair-mirror");
+        std::fs::write(&path, "{broken").unwrap();
+        let mirror = json!({"adapterBaseUrl":"https://mirror.test/adapters"});
+        let mut refreshes = Vec::new();
+        for settings in [mirror.clone(), mirror.clone(), json!({})] {
+            super::save_settings(
+                &path,
+                &Default::default(),
+                settings,
+                |source, allow_downgrade| refreshes.push((source, allow_downgrade)),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            refreshes,
+            [
+                (AdapterSource::from_settings(&mirror), false),
+                (AdapterSource::from_settings(&json!({})), true)
+            ]
+        );
+        std::fs::remove_file(path.with_extension("json.unreadable-1")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn missing_file_reads_as_empty_object() {
         let path = unique_path("missing");
 
@@ -1324,7 +1747,8 @@ mod tests {
         let path = unique_path("malformed-provider-guard");
         std::fs::write(&path, b"{not-json").expect("write malformed settings");
 
-        let settings = read_settings_for_provider_guard(&path);
+        let settings = read_settings_for_provider_guard(&path, &Default::default());
+        // Upstream leaves the standby out; here every provider stays usable.
         for provider in ["chatgpt", "claude", "gemini", "grok", "meta"] {
             assert!(ensure_provider_active_value(&settings, provider).is_ok());
         }

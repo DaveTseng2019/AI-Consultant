@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   attachmentChipName,
   attachmentChipSize,
@@ -53,7 +53,7 @@ export function InputBar({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const batchGeneration = useRef(0);
-  const submittingRef = useRef(false);
+  const submittingRef = useRef<symbol>();
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -62,6 +62,14 @@ export function InputBar({
     textarea.style.height = `${Math.min(textarea.scrollHeight, 120)}px`;
   }, [text]);
 
+  const stop = useCallback(() => {
+    // Stop invalidates a pending reset/preflight in App. Release the draft
+    // immediately and ignore late results, even after another submission.
+    submittingRef.current = undefined;
+    setIsSubmitting(false);
+    onCancel();
+  }, [onCancel]);
+
   // notes: only hears keys pressed in the app's own window. When focus is inside a provider's
   //        native webview the key goes to that page; forwarding it needs a Rust-side hook.
   useEffect(() => {
@@ -69,11 +77,11 @@ export function InputBar({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!isStopShortcut(event, currentSelectionText())) return;
       event.preventDefault();
-      onCancel();
+      stop();
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isProcessing, onCancel]);
+  }, [isProcessing, stop]);
 
   const commitAttachmentChips = (chips: AttachmentChip[]) => {
     attachmentChipsRef.current = chips;
@@ -163,21 +171,24 @@ export function InputBar({
     const trimmed = text.trim();
     const images = pastedImageDataUrls(pastedImagesRef.current);
     if ((!trimmed && !hasReadyAttachments && images.length === 0) || disabled || sendBlocked || isProcessing || isReadingFile || submittingRef.current) return;
-    submittingRef.current = true;
+    const submission = Symbol();
+    submittingRef.current = submission;
     setIsSubmitting(true);
     setAttachmentError(undefined);
     try {
       const decision = onSend(hasReadyAttachments ? formatInsertedFilesPrompt(readyFiles, trimmed) : trimmed, images);
       const accepted = decision instanceof Promise ? await decision : decision;
-      if (accepted !== false) {
+      if (submittingRef.current === submission && accepted !== false) {
         setText('');
         clearAttachments();
       }
     } catch {
-      setAttachmentError(t('input.sendFailed', locale));
+      if (submittingRef.current === submission) setAttachmentError(t('input.sendFailed', locale));
     } finally {
-      submittingRef.current = false;
-      setIsSubmitting(false);
+      if (submittingRef.current === submission) {
+        submittingRef.current = undefined;
+        setIsSubmitting(false);
+      }
     }
   };
 
@@ -225,7 +236,7 @@ export function InputBar({
 
   return (
     <div
-      className={`mt-3 space-y-2 rounded border p-2 transition-colors ${
+      className={`composer mt-3 space-y-2 rounded border p-2 transition-colors ${
         showDropActive ? 'border-emerald-400 dark:border-emerald-500 bg-emerald-50 dark:bg-emerald-950/20' : 'border-transparent'
       }`}
       onDragEnter={handleDragEnter}
@@ -235,10 +246,10 @@ export function InputBar({
     >
       {/* items-end: the buttons are flex children, so by default they stretched to the
           textarea's height - and it grows to 120px as you type, taking them with it. */}
-      <div className="flex items-end gap-2">
+      <div className="composer-row flex flex-wrap items-end justify-end gap-2">
         <textarea
           ref={textareaRef}
-          className="min-h-12 flex-1 resize-none border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 p-2 text-sm outline-none focus:border-emerald-500 disabled:opacity-50"
+          className="min-h-12 min-w-0 flex-1 resize-none border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 p-2 text-sm outline-none focus:border-emerald-500 disabled:opacity-50"
           value={text}
           onChange={(event) => setText(event.target.value)}
           onPaste={(event) => void handlePaste(event)}
@@ -270,7 +281,7 @@ export function InputBar({
           {isReadingFile ? t('input.reading', locale) : t('input.insertFile', locale)}
         </button>
         {isProcessing ? (
-          <button type="button" className="h-9 shrink-0 border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-950 px-3 text-xs text-red-800 dark:text-red-100 hover:bg-red-100 dark:hover:bg-red-900" onClick={onCancel}>
+          <button type="button" className="h-9 shrink-0 border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-950 px-3 text-xs text-red-800 dark:text-red-100 hover:bg-red-100 dark:hover:bg-red-900" onClick={stop}>
             {t('input.stop', locale)}
           </button>
         ) : null}

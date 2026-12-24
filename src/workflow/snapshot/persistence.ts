@@ -7,6 +7,8 @@ import { isSnapshotRedactionTier, type ExecutionSnapshot, type SnapshotRedaction
 export interface SnapshotPersistenceOptions {
   enabled?: boolean;
   tier?: SnapshotRedactionTier;
+  context?: string;
+  onFailure?: (reason: 'too-large' | 'write-failed') => void;
 }
 
 export async function persistSnapshotIfEnabled(
@@ -15,9 +17,10 @@ export async function persistSnapshotIfEnabled(
 ): Promise<void> {
   if (options?.enabled !== true) return;
   try {
-    await writeSnapshot(snapshot, options.tier);
+    await writeSnapshot(snapshot, options.tier, options.context);
   } catch (reason) {
     recordEventLog(eventFromSnapshotPersistenceFailure(snapshot.snapshotId, reason));
+    options.onFailure?.(reason === 'snapshot-too-large' ? 'too-large' : 'write-failed');
   }
 }
 
@@ -28,8 +31,9 @@ export async function persistSnapshotIfEnabled(
 export async function writeSnapshot(
   snapshot: ExecutionSnapshot,
   tier: SnapshotRedactionTier | undefined,
+  context?: string,
 ): Promise<void> {
   const resolved = isSnapshotRedactionTier(tier) ? tier : 'metadata-only';
-  const redacted = await redactSnapshot(snapshot, resolved);
+  const redacted = await redactSnapshot(snapshot, resolved, context);
   await host.snapshot.save(redacted.snapshotId, JSON.stringify(redacted));
 }

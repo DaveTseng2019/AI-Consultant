@@ -12,7 +12,7 @@ import type { AIProvider, BridgeMessage, ProviderState } from '../../shared/type
 import { t } from '../i18n/t';
 import { PresetCatalog } from '../ui/PresetCatalog';
 import { ProcessTrace } from '../ui/ProcessTrace';
-import { createProcessTrace, reduceProcessTraceEvent } from '../ui/processTraceModel';
+import { createProcessTrace, reduceProcessTraceEvent, responseInterruption } from '../ui/processTraceModel';
 import { defaultRolesForPreset, PRESET_CATALOG } from '../ui/presetCatalogData';
 
 interface ElementProps {
@@ -231,6 +231,12 @@ describe('N4 process trace', () => {
     expect(html).toContain(`<span class="sr-only">Gemini</span><span class="shrink-0 font-medium">${responseText}</span>`);
     // The aggregate row names no single provider, so it keeps its text and gets no logo.
     expect(html.match(/<img /g)).toHaveLength(2);
+  });
+
+  it('recognizes a bare Error: prefix only for system messages', () => {
+    const done: BridgeMessage = { v: 1, action: 'RESPONSE_DONE', transport: 'local', payload: 'Error: ENOENT' };
+    expect(responseInterruption({ ...done, provider: 'system' as AIProvider })).toBe('error');
+    expect(responseInterruption({ ...done, provider: 'claude' })).toBeUndefined();
   });
 
   it('starts Brainstorm with serial role rows instead of a misleading free fan-out row', () => {
