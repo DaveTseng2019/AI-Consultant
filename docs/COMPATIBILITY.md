@@ -149,6 +149,31 @@ providers could not sign in; this release waits for their report.
 | macOS: iframe navigations are no longer cancelled by the allowlist (ChatGPT sentinel, Claude hCaptcha) | **Not verified on macOS.** CI compiles on macOS and passes `cargo test` and clippy (run 45790920582) |
 | Windows and Linux behaviour is unchanged | **Automated tests only** (the user-agent override returns nothing for every provider on those two systems; WebView2 already fires only for the main frame) |
 
+### Tauri 2.13.1 upgrade, after v0.0.31 (2026-12-24)
+
+Tauri moves from 2.11.5 to 2.13.1, and the vendored wry from 0.55.1 to 0.58.2. The macOS iframe change
+is carried over: wry 0.58.2 still hands iframe navigations to the navigation handler. Tauri now places
+the AI pages on Linux itself, so the app's own GTK layout code is gone.
+
+**The AppImage runs on native Wayland.** The earlier AppImage forced X11 and shipped its own
+`libwayland-client`. This one does neither, so it uses Wayland on a Wayland desktop. To go back to X11,
+start it with `GDK_BACKEND=x11`.
+
+Linux environment: Ubuntu 24.04 on WSL2, an AppImage built in that checkout, a new profile with no
+account signed in. X11 ran on a virtual screen (Xvnc), Wayland on WSLg.
+
+| Item | Result |
+|---|---|
+| Linux X11: the AI page fills its pane, also after a window resize and after switching to another AI | **Verified** (1 run) |
+| Linux X11: typing inside the ChatGPT page; the settings dialog is not covered by the AI page | **Verified** (1 run) |
+| Linux X11: Claude's Cloudflare check passed with nobody clicking | **Verified** (1 run, signed out) |
+| Linux Wayland: the window opens and the AI page fills its pane | **Verified** (1 run) |
+| Linux Wayland: typing, resizing, switching | **Unverified** |
+| Linux with a signed-in account | **Unverified** |
+| Windows, development build: all five providers show "Ready", still signed in | **Verified** (1 run) |
+| Windows, development build: free mode to all five, stop mid-answer, window resize and divider drag, typing in an AI page after switching back from another program | **Verified** (manual test by the maintainer) |
+| macOS | **CI only** |
+
 ### v0.0.31 Claude's human check, Meta AI's new page and fixes from the original project (2026-12-24)
 
 Environment: Windows 11 Pro `10.0.26200`, development build (`pnpm tauri dev`), real signed-in accounts
@@ -168,7 +193,7 @@ find it and reported a signed-out page. It is now matched by the structure of it
 | Free mode to all five, answers with formulas and tables | **Verified** (manual test by the maintainer) |
 | Stop mid-answer, image-only message, asking inside the ChatGPT page, replay | **Verified** (manual test by the maintainer) |
 | Released portable build: starts, all five show "Ready" | **Verified** (1 run unpacked directly, 1 run after the automatic update from `v0.0.30`) |
-| The fixed Claude pane meeting a human check again | **To verify**: it has not happened since the fix |
+| The fixed Claude pane meeting a human check again | **Verified on Linux only** (1 run, signed out; see the Tauri 2.13.1 section above). Not seen again on Windows |
 | Answers that arrive after a timeout, full storage, a damaged settings file | **Automated tests only** |
 | macOS and Linux | **CI only** |
 

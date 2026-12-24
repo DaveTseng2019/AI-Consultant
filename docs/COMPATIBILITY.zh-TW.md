@@ -135,6 +135,30 @@ macOS 診斷檔（`nav-blocked sentinel.openai.com`、`newassets.hcaptcha.com`�
 | macOS：iframe 導覽不再被白名單取消（ChatGPT sentinel、Claude hCaptcha） | **未在 macOS 實機驗證**；CI 在 macOS 編譯並通過 cargo test、clippy（run 45790920582） |
 | Windows 與 Linux 的導覽行為不變 | **僅自動化測試**（User-Agent 覆寫在這兩個系統上對每一家都不生效；WebView2 原本就只對主頁觸發） |
 
+### v0.0.31 之後：Tauri 升級到 2.13.1（2026-12-24）
+
+Tauri 從 2.11.5 升到 2.13.1，vendored 的 wry 從 0.55.1 升到 0.58.2。macOS 的 iframe 修改保留：
+wry 0.58.2 仍然把 iframe 的導覽交給 navigation handler。Linux 上的 AI 頁面改由 Tauri 自己定位，
+app 自寫的 GTK 版面程式已移除。
+
+**AppImage 改用原生 Wayland。** 以前的 AppImage 強制使用 X11，並且自帶 `libwayland-client`。
+這一版兩者都沒有，所以在 Wayland 桌面會直接用 Wayland。要改回 X11，啟動時加上 `GDK_BACKEND=x11`。
+
+Linux 環境：WSL2 的 Ubuntu 24.04，在該份原始碼建置的 AppImage，全新的資料，沒有登入任何帳號。
+X11 用虛擬螢幕（Xvnc），Wayland 用 WSLg。
+
+| 項目 | 結果 |
+|---|---|
+| Linux X11：AI 頁面填滿窗格，縮放視窗與切換到另一家之後也一樣 | **已驗證**（1 次） |
+| Linux X11：在 ChatGPT 頁面裡打字；設定視窗不會被 AI 頁面蓋住 | **已驗證**（1 次） |
+| Linux X11：Claude 的 Cloudflare 驗證在沒有人點擊的情況下通過 | **已驗證**（1 次，未登入） |
+| Linux Wayland：視窗開啟，AI 頁面填滿窗格 | **已驗證**（1 次） |
+| Linux Wayland：打字、縮放、切換 | **未驗證** |
+| Linux 使用已登入的帳號 | **未驗證** |
+| Windows 開發建置：五家都是「就緒」，登入都還在 | **已驗證**（1 次） |
+| Windows 開發建置：自由模式同時問五家、中途按「停止」、縮放視窗與拖曳分隔線、切換程式後回來在 AI 頁面裡打字 | **已驗證**（維護者手動測試） |
+| macOS | **僅 CI** |
+
 ### v0.0.31 Claude 人機驗證、Meta AI 新版頁面與原始專案的修正（2026-12-24）
 
 環境：Windows 11 Pro `10.0.26200`，開發建置（`pnpm tauri dev`），五家都用已登入的真實帳號。
@@ -150,7 +174,7 @@ macOS 診斷檔（`nav-blocked sentinel.openai.com`、`newassets.hcaptcha.com`�
 | 自由模式同時問五家，回答含公式與表格 | **已驗證**（維護者手動測試） |
 | 中途按「停止」、只送圖片、在 ChatGPT 網頁裡直接提問、重播 | **已驗證**（維護者手動測試） |
 | release 上的可攜版：啟動，五家都是「就緒」 | **已驗證**（直接解壓 1 次、從 `v0.0.30` 自動更新 1 次） |
-| 修正後的 Claude 再次遇到人機驗證 | **待驗**：修正後還沒有遇到 |
+| 修正後的 Claude 再次遇到人機驗證 | **僅在 Linux 驗證**（1 次，未登入；見上面 Tauri 2.13.1 一節）。Windows 修正後還沒有再遇到 |
 | 逾時後才到的回答、儲存空間不足、設定檔損壞 | **僅自動化測試** |
 | macOS 與 Linux | **僅 CI** |
 

@@ -46,6 +46,11 @@ pub(crate) fn fit_main_window(window: &WebviewWindow, min_logical: (f64, f64)) {
     let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) else {
         return;
     };
+    // GTK reports a zero size on Wayland until the window is mapped. There is nothing to fit yet,
+    // and passing the zero on would ask GTK for an empty window. The configured size stays.
+    if outer.width == 0 || outer.height == 0 {
+        return;
+    }
     // The work area holds the outer frame, but the size setters take the inner size. Fit the outer
     // size and take the frame off again, or every launch would grow the window by one frame.
     let frame = (

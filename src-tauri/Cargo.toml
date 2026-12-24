@@ -15,15 +15,15 @@ name = "ai_consultant_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "=2.6.3", features = [] }
+tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "=2.11.5", features = ["unstable"] }
+tauri = { version = "=2.13.1", features = ["unstable"] }
 # Inactive compatibility dependency: the plugin is never registered. The in-app
 # update (settings.rs) runs the NSIS setup or Expand-Archive itself, so the
 # plugin's archive extraction stays disabled.
 tauri-plugin-updater = { version = "=2.10.1", default-features = false, features = ["rustls-tls"] }
-tauri-plugin-dialog = "=2.7.1"
+tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-opener = "=2.5.4"
 reqwest = { version = "0.12.12", features = ["json", "rustls-tls"], default-features = false }
 serde = { version = "1.0.217", features = ["derive"] }
@@ -36,13 +36,6 @@ tauri-plugin-single-instance = "=2.4.3"
 # the title watcher now uses Tauri's cross-platform WebviewBuilder::on_document_title_changed.
 [target.'cfg(windows)'.dependencies]
 windows = "=0.61.3"
-
-# linux: set_bounds is a no-op there -- wry packs every webview into the window's GtkBox, so GTK
-# decides the geometry and the rectangle we ask for is discarded. Reaching the widget directly is
-# the only way to give a provider a size. Pinned to the version Tauri already resolves, so this
-# adds no second gtk to the tree.
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "=0.18.2"
 
 # macOS: wry asks the navigation handler about iframe navigations too; the vendored copy only asks
 # about the main frame, like WebView2. See vendor/wry/VENDORED.md.

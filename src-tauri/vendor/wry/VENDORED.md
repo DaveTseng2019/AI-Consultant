@@ -2,9 +2,11 @@
 
 ## Source
 
-crates.io `wry` 0.55.1, copied unchanged from the cargo registry, then patched in one place.
-The version in `Cargo.toml` stays at 0.55.1. The root `src-tauri/Cargo.toml` redirects to this
+crates.io `wry` 0.58.2, copied unchanged from the cargo registry, then patched in one place.
+The version in `Cargo.toml` stays at 0.58.2. The root `src-tauri/Cargo.toml` redirects to this
 copy with `[patch.crates-io]`.
+wry 0.58.2 still asks the handler about subframe navigations (`navigation.rs` checked on
+2026-12-24).
 
 ## Why it is patched
 
