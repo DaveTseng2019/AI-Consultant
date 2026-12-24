@@ -117,10 +117,12 @@ A tag name containing `-pre` is marked as a prerelease (for example `v0.2.0-pre.
 | macOS | An ad-hoc signed `.dmg`; CI mounts it and strictly verifies the embedded `.app` signature |
 | Linux | `.AppImage` |
 
-The portable `.exe` sits next to a `PORTABLE` marker file. Portable mode **hides the in-app update
-check**, and portable users fetch new versions from GitHub Releases themselves. Installed users can
-use "Settings → check for updates" to detect a new version and open the download page — the app
-never downloads or installs anything by itself.
+`SHA256SUMS.txt` is attached as well and lists the hashes of the four files.
+
+The portable `.exe` sits next to a `PORTABLE` marker file, which tells the app that it is a portable
+build. On Windows, both the installed and the portable build can download and install a new version
+from "Settings → Updates", or at startup; a confirmation window always comes first. macOS and Linux
+only report a new version, and users update from the download page.
 
 ## Pre-release checklist
 
@@ -143,7 +145,7 @@ never downloads or installs anything by itself.
 
 - The final identifier is `tw.micasa.aiconsultant`.
 - GitHub Releases is the only update channel. The app may check whether a new version exists and
-  open its page, but it **never downloads or installs an update by itself**.
+  open its page. A Windows build may download and install it, but **never without the user confirming**.
 - A release tag also carries the Agent-Ready Source Release manifest and Skills, but they only
   start `tauri dev` from a trusted checkout. That is not a packaged artifact, a container, an
   updater, or a host-tool installer. See

@@ -167,6 +167,7 @@ find it and reported a signed-out page. It is now matched by the structure of it
 | All five providers show "Ready" | **Verified** (development build and locally packaged build, 1 run each) |
 | Free mode to all five, answers with formulas and tables | **Verified** (manual test by the maintainer) |
 | Stop mid-answer, image-only message, asking inside the ChatGPT page, replay | **Verified** (manual test by the maintainer) |
+| Released portable build: starts, all five show "Ready" | **Verified** (1 run unpacked directly, 1 run after the automatic update from `v0.0.30`) |
 | The fixed Claude pane meeting a human check again | **To verify**: it has not happened since the fix |
 | Answers that arrive after a timeout, full storage, a damaged settings file | **Automated tests only** |
 | macOS and Linux | **CI only** |
@@ -195,7 +196,7 @@ both setups had the version temporarily set to `0.0.1`:
 | On an installed copy, "download and update" on the Updates tab | **Passed** (installed). The exe reported `0.0.26` afterwards and reopened. This run found the script waiting until the app closed; fixed |
 | Automatic update at startup on an installed copy | **Passed** (installed, after the fix). About 6 seconds from the confirmation to the reopened app; the script exited at once and left no temporary files |
 | A silent install is not blocked by the language selector | **Passed** (`/S`). The `/P` passive runs in the two rows above showed no language selector either |
-| A portable build downloads and installs at startup | **Not tested**. A local build has no `PORTABLE` marker. Planned for the update from the `v0.0.26` portable build to the next version |
+| A portable build downloads and installs at startup | **Passed** (2026-12-24, the released `v0.0.30` portable build updated to `v0.0.31`, 1 run). About 4 seconds after the confirmation the files were replaced and the app reopened; the exe matches the released one |
 | Each option turns on only when stored as a literal `true`; each kind of build gets only its own file | **Automated tests only** |
 | macOS and Linux | **Not tested** in this version |
 

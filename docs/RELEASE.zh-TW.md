@@ -112,9 +112,11 @@ tag 名稱含 `-pre` 會被標成 prerelease（例如 `v0.2.0-pre.1`）。
 | macOS | ad-hoc 簽章的 `.dmg`；CI 會掛載它並嚴格驗證內嵌 `.app` 的簽章 |
 | Linux | `.AppImage` |
 
-可攜版的 `.exe` 旁邊會放一個 `PORTABLE` 標記檔。可攜模式**隱藏 app 內的更新檢查介面**，
-可攜版使用者靠自己到 GitHub Releases 下載新版。安裝版使用者可以用「設定 → 檢查更新」
-偵測新版並開啟下載頁——app 不會自己下載或安裝。
+另附 `SHA256SUMS.txt`，列出上面四個檔案的雜湊。
+
+可攜版的 `.exe` 旁邊會放一個 `PORTABLE` 標記檔，app 靠它認出自己是可攜版。Windows 的安裝版與可攜版
+都可以在「設定 → 更新」下載並安裝新版，也可以在啟動時自動更新；安裝前一定會先跳確認視窗。
+macOS 與 Linux 只會通知有新版，使用者要到下載頁更新。
 
 ## 發佈前的檢查清單
 
@@ -133,8 +135,8 @@ tag 名稱含 `-pre` 會被標成 prerelease（例如 `v0.2.0-pre.1`）。
 ## 凍結的發佈政策
 
 - 最終 identifier 是 `tw.micasa.aiconsultant`。
-- GitHub Releases 是唯一的更新管道。app 可以檢查有沒有新版並開啟它的頁面，
-  但**不會自己下載或安裝更新**。
+- GitHub Releases 是唯一的更新管道。app 可以檢查有沒有新版並開啟它的頁面。
+  Windows 版可以下載並安裝更新，但**沒有使用者確認就不會安裝**。
 - release tag 同時帶著 Agent-Ready Source Release 的 manifest 與 Skills，但它們只會從可信的
   checkout 啟動 `tauri dev`。那不是打包產物、容器、更新器或宿主工具安裝程式。
   見 [`AGENT-READY-SOURCE-RELEASE.zh-TW.md`](./AGENT-READY-SOURCE-RELEASE.zh-TW.md)。
