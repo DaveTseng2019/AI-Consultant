@@ -425,6 +425,53 @@ describe('serializeResponseText', () => {
   });
 });
 
+describe('ChatGPT code widget', () => {
+  const code = "if True:\n    print('a  b')";
+  const widget = (source: string) => {
+    const line = (...children: FakeNode[]) => element('div', children);
+    const header = element('div', [
+      element('svg'),
+      element('div', [text('Python')]),
+      element('div', [element('button', [], { 'aria-label': '複製代碼' }), element('button', [text('執行')])]),
+    ], { 'data-markdown-copy': 'exclude', contenteditable: 'false' });
+    const editor = element('div', [
+      line(element('span', [text('if')]), text(' '), element('span', [text('True')]), text(':')),
+      line(text('    '), element('span', [text('print')]), text('('), element('span', [text("'a  b'")]), text(')')),
+    ], { contenteditable: 'true', role: 'textbox', 'data-language': 'python' });
+    const frame = element('div', [header, element('div', [editor])], {
+      'data-code-block': 'true', 'data-markdown-copy': 'code-block', 'data-language': 'python',
+    });
+    return element('div', [
+      element('div', [frame], { 'data-language': 'python', 'data-chatgpt-copy-code': source }),
+    ], { 'data-client-defined-widget': 'code_block' });
+  };
+
+  it('fences the exact copy source and leaves out the widget chrome', () => {
+    expect(serialize(element('div', [widget(code + '\n')]))).toBe('```python\n' + code + '\n```');
+    expect(serialize(element('div', [widget(code.replace('\n', '\r\n'))]))).toBe('```python\n' + code + '\n```');
+  });
+
+  it('lengthens the fence when the copy source holds a fence', () => {
+    expect(serialize(element('div', [widget('a = """\n```\n"""')]))).toBe('````python\na = """\n```\n"""\n````');
+  });
+
+  it('indents a widget in a list item the same way as a <pre> block', () => {
+    const inList = (block: FakeNode) =>
+      serialize(element('ol', [element('li', [element('p', [text('run')]), block])], { start: '3' }));
+    const pre = element('pre', [element('code', [text(code)], { class: 'language-python' })]);
+
+    expect(inList(widget(code))).toBe(inList(pre));
+    expect(inList(widget(code))).toBe("3. run\n\n   ```python\n   if True:\n       print('a  b')\n   ```");
+  });
+
+  it('reads the children as before when the copy source is empty', () => {
+    const output = serialize(element('div', [widget('')]));
+
+    expect(output).not.toContain('```');
+    expect(output).toContain("print('a b')");
+  });
+});
+
 describe('finalResponseText', () => {
   it('uses the finish-time DOM read as authoritative and falls back only when it is absent', () => {
     expect(finalResponseText('opening line', 'opening line and the rest')).toBe('opening line and the rest');

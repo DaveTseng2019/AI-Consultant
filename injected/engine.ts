@@ -88,10 +88,12 @@ export function effectiveAdapter(config: AdapterConfig): AdapterConfig {
     ];
     // The page without data-testid composers: its labels are translated, so match the form.
     const composer = 'form[data-composer] textarea[name="prompt"]';
+    // With an image attached, that page hides the textarea and edits the prompt here instead.
+    const attachmentEditor = 'form[data-composer] [data-editor][role="textbox"]';
     return {
       ...config,
-      inputSelectors: [...hydrated, composer, ...config.inputSelectors],
-      loginDetectors: [...hydrated, composer, ...config.loginDetectors],
+      inputSelectors: [...hydrated, composer, attachmentEditor, ...config.inputSelectors],
+      loginDetectors: [...hydrated, composer, attachmentEditor, ...config.loginDetectors],
       sendButtonSelectors: [...config.sendButtonSelectors, 'form[data-composer] button[type="submit"]'],
       stopButtonSelectors: [...(config.stopButtonSelectors ?? []), 'form[data-composer] button[data-stop]'],
     };
@@ -190,6 +192,8 @@ const CHATGPT_LIVE_SEND_BUTTON_SELECTORS = [
 const PRIMARY_ACTION = 'button[data-composer-primary-action]';
 const RECORDING_BAR = '[data-dictation-recording-controls], [data-testid="audio-attachment-recording"]';
 const EDITORS = 'textarea, .ProseMirror, [contenteditable="true"]';
+// ChatGPT puts editable widgets inside long answers, ahead of the composer in the DOM.
+const CHATGPT_ANSWER_EDITORS = '[data-oai-writing-block-surface], [data-client-defined-widget]';
 const INACTIVE_CONTROL = '[hidden], [inert], [aria-hidden="true"], dialog, [role="dialog"]';
 const CLAUDE_SEND = /^(send( message)?|傳送訊息|送出|发送消息|送信|メッセージを送信|senden|nachricht senden|전송|메시지 보내기|envoyer( le message)?|enviar( mensaje| mensagem)?|invia( messaggio)?|kirim( pesan)?|संदेश भेजें)$/i;
 const CLAUDE_STOP = new Set([
@@ -753,6 +757,14 @@ class InactiveSendOperationError extends Error {
     if (activeAdapter.provider === 'meta') {
       return queryFirstUsable(activeAdapter.inputSelectors);
     }
+    if (activeAdapter.provider === 'chatgpt') {
+      for (const selector of activeAdapter.inputSelectors) {
+        for (const match of document.querySelectorAll(selector)) {
+          if (!match.closest(CHATGPT_ANSWER_EDITORS)) return match;
+        }
+      }
+      return null;
+    }
     return queryFirst(activeAdapter.inputSelectors);
   }
 
@@ -1021,7 +1033,8 @@ class InactiveSendOperationError extends Error {
       assertInputLanded(input, text, activeAdapter.inputStrategy);
       // After the text, never before: the paste strategies select the whole editor before pasting,
       // which would take an inline image with it.
-      if ((await pasteImages(input, images, assertCanMutate)) > 0) pendingTurnHasImages = true;
+      const pasted = await pasteImages(activeAdapter.provider, input, images, assertCanMutate);
+      if (pasted > 0) pendingTurnHasImages = true;
     } catch (error) {
       if (error instanceof ChallengeActiveError) {
         return undefined;
@@ -1040,7 +1053,12 @@ class InactiveSendOperationError extends Error {
     return { activeAdapter, input, injectionStartedAt };
   }
 
-  async function pasteImages(input: Element, images: readonly string[], assertCanMutate: ChallengeMutationGuard) {
+  async function pasteImages(
+    provider: AIProvider,
+    input: Element,
+    images: readonly string[],
+    assertCanMutate: ChallengeMutationGuard,
+  ) {
     let pasted = 0;
     for (const dataUrl of images) {
       const file = fileFromDataUrl(dataUrl);
@@ -1052,10 +1070,24 @@ class InactiveSendOperationError extends Error {
       tryFocus(input as HTMLElement, 'image paste');
       const transfer = new DataTransfer();
       transfer.items.add(file);
-      input.dispatchEvent(
+      const unhandled = input.dispatchEvent(
         new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }),
       );
       assertCanMutate();
+      // Until its image notice is accepted, Gemini leaves the paste unhandled and would send the text alone.
+      if (unhandled && provider === 'gemini') {
+        throw new InputInjectionError(
+          'gemini did not take the pasted image; paste one image in the Gemini page and accept its notice, then resend',
+        );
+      }
+      // 2026-12-29: Claude ignores a synthetic paste, while its own file field takes the same file.
+      if (unhandled && provider === 'claude') {
+        const field = document.querySelector('input[data-testid="file-upload"]') as HTMLInputElement | null;
+        if (!field) throw new InputInjectionError('claude did not take the pasted image');
+        field.files = transfer.files;
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+        assertCanMutate();
+      }
       pasted += 1;
       await sleep(IMAGE_PASTE_SETTLE_MS);
       assertCanMutate();
@@ -1126,7 +1158,8 @@ class InactiveSendOperationError extends Error {
   // already trusts to tell that a send landed.
   function watchNativeTurn() {
     if (!adapter || waitingForResponse || nativeAdoptPending || activeSendOperation !== undefined) return;
-    const prompt = composerPromptText(queryFirst(adapter.inputSelectors));
+    const composer = adapter.provider === 'chatgpt' ? queryInput(adapter) : queryFirst(adapter.inputSelectors);
+    const prompt = composerPromptText(composer);
     if (prompt) {
       nativeDraftText = prompt;
       // The response baseline has to predate the send. A composer that still holds a draft is the
@@ -1403,8 +1436,8 @@ class InactiveSendOperationError extends Error {
       return { ok: false, path: 'enter-key', detail: 'provider resumed generation before activation' };
     }
     if (activeAdapter.sendStrategy !== 'enter') {
-      // Claude may keep Send disabled while an attached image uploads (not verified live).
-      const awaitsUpload = activeAdapter.provider === 'claude' && pendingTurnHasImages;
+      // Send can stay disabled while an attached image uploads: verified live on Meta, not on Claude.
+      const awaitsUpload = ['claude', 'meta'].includes(activeAdapter.provider) && pendingTurnHasImages;
       await retryLookup(
         () => {
           const button = liveInput ? querySendButton(activeAdapter, liveInput) : null;
@@ -1441,8 +1474,8 @@ class InactiveSendOperationError extends Error {
       const sendBtn = querySendButton(activeAdapter, liveInput);
       if (sendBtn) {
         if (isDisabled(sendBtn)) {
-          if (activeAdapter.provider === 'claude') {
-            doneWithError('claude send button disabled', activeAdapter.provider, sendOperation);
+          if (activeAdapter.provider === 'claude' || awaitsUpload) {
+            doneWithError(`${activeAdapter.provider} send button disabled`, activeAdapter.provider, sendOperation);
             return { ok: false, path: 'button-click', detail: 'send button disabled' };
           }
           logEngine(`${activeAdapter.provider} send path: send button disabled; falling back to enter`);
@@ -1518,7 +1551,9 @@ class InactiveSendOperationError extends Error {
       return null;
     }
     if (!allowComposerRestore) return null;
-    if (liveInput === stagedInput && ['claude', 'gemini'].includes(provider)) {
+    // Refilling Meta's attachment editor would replace its children, and the image with them.
+    const holdsAttachment = provider === 'meta' && liveInput.hasAttribute?.('data-editor');
+    if (holdsAttachment || (liveInput === stagedInput && ['claude', 'gemini'].includes(provider))) {
       doneWithError(provider + ' composer changed before send', provider, sendOperation);
       return null;
     }
@@ -1989,7 +2024,8 @@ class InactiveSendOperationError extends Error {
     const omitSelector = meta
       ? `.hidden, [hidden], ${META_THINKING_STATUS}${metaArticle ? ', .ur-cite' : ''}`
       : chatGpt ? CHATGPT_REPLY_OMISSIONS
-      : adapter?.provider === 'grok' ? '.thinking-container' : undefined;
+      // Grok heads each reply with a screen-reader "Grok" title, which alone ended the turn before the body.
+      : adapter?.provider === 'grok' ? '.thinking-container, h2[id^="turn-heading-"]' : undefined;
     if (!chatGpt && omitSelector && response.closest(omitSelector)) return null;
     if (chatGpt && response.closest(CHATGPT_ACTIONS_AND_THINKING)) return null;
     // A live region can wrap the entire answer. Filter its internal status rows only.
@@ -2769,6 +2805,7 @@ class InactiveSendOperationError extends Error {
   function getInputText(input: Element | null): string {
     if (!input) return '';
     if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) return input.value;
+    if (input.hasAttribute?.('data-editor')) return attachmentEditorText(input);
     // Quill writes one P per line. Reading innerText can erase indentation
     // under normal white-space rules, while textContent alone joins the lines.
     const nodes = Array.from(input.childNodes ?? []);
@@ -2776,6 +2813,27 @@ class InactiveSendOperationError extends Error {
       return nodes.map(node => node.textContent).join('\n');
     }
     return (input as HTMLElement).innerText || input.textContent || '';
+  }
+
+  // Meta keeps the prompt as literal text beside its attachment chips. innerText and textContent
+  // both take in the space the page adds after a chip, so read the nodes instead.
+  function attachmentEditorText(editor: Element): string {
+    let text = '';
+    let afterAttachment = false;
+    for (const node of Array.from(editor.childNodes ?? [])) {
+      if (node.nodeType === 8) continue;
+      const element = node.nodeType === 1 ? (node as Element) : undefined;
+      if (element?.getAttribute('contenteditable') === 'false') {
+        afterAttachment = true;
+        continue;
+      }
+      let part = node.textContent ?? '';
+      if (element) part = element.tagName.toUpperCase() === 'BR' ? '\n' : attachmentEditorText(element);
+      else if (afterAttachment) part = part.replace(/^[ \u00a0]/, '');
+      if (node.textContent || element) afterAttachment = false;
+      text += part;
+    }
+    return text;
   }
 
   function assertInputLanded(input: Element, text: string, strategy: InputStrategyName) {

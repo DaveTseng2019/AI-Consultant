@@ -92,6 +92,9 @@ function serializeNode(node: Node, context: SerializationContext): string {
 
   if (tag === 'BR') return '\n';
   if (tag === 'HR') return block('---');
+  // ChatGPT draws its code widget as an editor without <pre>, and keeps the exact source here.
+  const source = attribute(element, 'data-chatgpt-copy-code');
+  if (source?.trim()) return block(protectCopySource(element, source, context));
   if (isRenderedDiagram(element, tag)) return block(protectRenderedMermaid(element, context));
   if (tag === 'PRE') return block(protectCodeBlock(element, context));
   if (tag === 'TABLE') return block(tableToMarkdown(element, context));
@@ -315,6 +318,11 @@ function protectCodeBlock(element: Element, context: SerializationContext): stri
   if (!code && (context.omitSelector || element.textContent)) return '';
   const language = (diagram ? diagram.language : codeLanguage(codeElement ?? element)) || mermaidLanguage(code);
   return protectFence(code, language, context);
+}
+
+function protectCopySource(element: Element, source: string, context: SerializationContext): string {
+  const code = source.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  return protectFence(code, codeLanguage(element) || mermaidLanguage(code), context);
 }
 
 // Grok draws a diagram directly into the answer with no <pre> and no <code>: the block is a

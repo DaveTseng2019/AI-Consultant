@@ -2852,6 +2852,63 @@ describe('injected engine input hardening', () => {
       .toEqual(['First\n\nSecond', 'First\n\nSecond']);
   });
 
+  const mountGrokTitledReply = async () => {
+    vi.useFakeTimers();
+    const env = createEnv({ inputKind: 'textarea' });
+    env.input.setAttribute('aria-label', 'Ask Grok anything');
+    env.sendButton?.setAttribute('data-testid', 'chat-submit');
+    const handler = await installEngine(env);
+    dispatchAdapter(handler, bundledGrokAdapter());
+    send(handler, 'question');
+    await vi.advanceTimersByTimeAsync(PRE_SEND_DELAY_MS);
+    env.input.setVisibleText('');
+    const reply = new ReplyElement(env.document, 'div');
+    reply.setAttribute('data-testid', 'assistant-message');
+    const title = new ReplyElement(env.document, 'h2', 'Grok');
+    title.setAttribute('id', 'turn-heading-abc');
+    reply.appendChild(title);
+    env.document.body.appendChild(reply);
+    const addBody = () => {
+      const body = new ReplyElement(env.document, 'div');
+      body.setAttribute('data-response-markdown', 'true');
+      reply.appendChild(body);
+      return body;
+    };
+    const payloads = () => env.emitted.filter(m => m.action.startsWith('RESPONSE_')).map(m => m.payload);
+    return { env, addBody, payloads };
+  };
+  const settle = async () => {
+    FakeMutationObserver.notify();
+    const { backupPollMs, doneDelayMs } = grokAdapterSeed.timing;
+    await vi.advanceTimersByTimeAsync(doneDelayMs + backupPollMs);
+  };
+
+  it('leaves the Grok reply title out of the answer', async () => {
+    const { addBody, payloads } = await mountGrokTitledReply();
+    addBody().setVisibleText('The answer.');
+    await settle();
+    expect(payloads()).toEqual(['The answer.', 'The answer.']);
+  });
+
+  it('does not complete a Grok reply that only has its title', async () => {
+    const { addBody, payloads } = await mountGrokTitledReply();
+    await settle();
+    await settle();
+    expect(payloads()).toEqual([]);
+    addBody().setVisibleText('The late answer.');
+    await settle();
+    expect(payloads()).toEqual(['The late answer.', 'The late answer.']);
+  });
+
+  it('keeps a heading that belongs to the Grok answer', async () => {
+    const { env, addBody, payloads } = await mountGrokTitledReply();
+    const body = addBody();
+    body.appendChild(new ReplyElement(env.document, 'h2', 'Summary'));
+    body.appendChild(new ReplyElement(env.document, 'p', 'Details.'));
+    await settle();
+    expect(payloads()).toEqual(['## Summary\n\nDetails.', '## Summary\n\nDetails.']);
+  });
+
   it('does not start the Grok completion delay on thinking alone', async () => {
     vi.useFakeTimers();
     const env = createEnv({ inputKind: 'textarea' });
@@ -5933,6 +5990,7 @@ describe('injected engine input hardening', () => {
     vi.useFakeTimers();
     const { env, addButton } = mountClaudeForm();
     const submit = addButton('Send message');
+    env.input.handlesPaste = true;
     submit.disabled = true;
     submit.onClick = () => env.input.setVisibleText('');
     const handler = await installEngine(env);
@@ -5951,6 +6009,7 @@ describe('injected engine input hardening', () => {
     vi.useFakeTimers();
     const { env, addButton } = mountClaudeForm();
     const submit = addButton('Send message');
+    env.input.handlesPaste = true;
     submit.disabled = true;
     const handler = await installEngine(env);
     dispatchClaude(handler);
@@ -5972,6 +6031,304 @@ describe('injected engine input hardening', () => {
     send(handler, 'hello', 'claude');
     await vi.advanceTimersByTimeAsync(PRE_SEND_DELAY_MS);
     expect(errorDone(env)?.payload).toContain('claude send button disabled');
+  });
+
+  const addClaudeFileField = (env: FakeDomEnv) => {
+    const field = new FakeElement(env.document, 'input');
+    field.setAttribute('data-testid', 'file-upload');
+    field.setAttribute('type', 'file');
+    env.document.body.appendChild(field);
+    return field;
+  };
+
+  it('hands an image to the Claude file field when the paste is left unhandled', async () => {
+    vi.useFakeTimers();
+    const { env, addButton } = mountClaudeForm();
+    const submit = addButton('Send message');
+    submit.onClick = () => env.input.setVisibleText('');
+    const field = addClaudeFileField(env);
+    let bubbled: boolean | undefined;
+    field.onDispatch = (event) => { bubbled = event.bubbles; };
+    const handler = await installEngine(env);
+    dispatchClaude(handler);
+    sendWithImage(handler);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + PRE_SEND_DELAY_MS);
+    expect(field.files?.map((file) => file.type)).toEqual(['image/png']);
+    expect([field.events, bubbled]).toEqual([['change'], true]);
+    expect(submit.clickCount).toBe(1);
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  it('leaves the Claude file field alone when the page takes the paste', async () => {
+    vi.useFakeTimers();
+    const { env, addButton } = mountClaudeForm();
+    const submit = addButton('Send message');
+    submit.onClick = () => env.input.setVisibleText('');
+    env.input.handlesPaste = true;
+    const field = addClaudeFileField(env);
+    const handler = await installEngine(env);
+    dispatchClaude(handler);
+    sendWithImage(handler);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + PRE_SEND_DELAY_MS);
+    expect([field.files, field.events]).toEqual([undefined, []]);
+    expect(submit.clickCount).toBe(1);
+  });
+
+  it('reports a Claude image that neither the paste nor a file field took, without sending', async () => {
+    vi.useFakeTimers();
+    const { env, addButton } = mountClaudeForm();
+    const submit = addButton('Send message');
+    const handler = await installEngine(env);
+    dispatchClaude(handler);
+    sendWithImage(handler);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + PRE_SEND_DELAY_MS);
+    expect(errorDone(env)?.payload).toContain('claude did not take the pasted image');
+    expect([submit.clickCount, keyEventCount(env.input)]).toEqual([0, 0]);
+  });
+
+  const sendImageTo = (handler: (message: BridgeMessage) => void, provider: AIProvider, text = 'look') =>
+    handler({
+      v: 1,
+      action: 'SEND_MESSAGE',
+      provider,
+      payload: { text, images: ['data:image/png;base64,AAAA'] },
+    });
+
+  it('reports a Gemini image paste left unhandled, sends nothing, and accepts the next send', async () => {
+    vi.useFakeTimers();
+    const env = createEnv({ inputKind: 'textarea' });
+    env.sendButton!.onClick = () => env.input.setVisibleText('');
+    const handler = await installEngine(env);
+    dispatchAdapter(handler, { provider: 'gemini' });
+    sendImageTo(handler, 'gemini');
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(errorDone(env)?.payload).toBe(
+      '[Error: gemini input injection failed: gemini did not take the pasted image; paste one image in the Gemini page and accept its notice, then resend]',
+    );
+    expect([env.sendButton!.clickCount, keyEventCount(env.input)]).toEqual([0, 0]);
+
+    // The draft of the failed turn is still in the composer.
+    env.input.handlesPaste = true;
+    env.emitted.length = 0;
+    sendImageTo(handler, 'gemini', 'look again');
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + PRE_SEND_DELAY_MS);
+    expect(env.sendButton!.clickCount).toBe(1);
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  it.each([
+    ['gemini', true],
+    ['chatgpt', false],
+  ] as const)('sends a %s image turn (paste handled: %s)', async (provider, handled) => {
+    vi.useFakeTimers();
+    const env = createEnv({ inputKind: 'textarea' });
+    env.sendButton!.onClick = () => env.input.setVisibleText('');
+    env.input.handlesPaste = handled;
+    const handler = await installEngine(env);
+    dispatchAdapter(handler, { provider });
+    sendImageTo(handler, provider);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + PRE_SEND_DELAY_MS);
+    expect(env.sendButton!.clickCount).toBe(1);
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  // With an image attached, Meta hides its textarea and moves the prompt into a new editor,
+  // which keeps the text as one literal node and adds a space after the attachment chip.
+  const mountMetaAttachment = () => {
+    const env = createEnv({ inputKind: 'textarea' });
+    const form = mountMetaComposer(env);
+    const textarea = env.input as FakeTextAreaElement;
+    const editor = new FakeElement(env.document, 'div') as FakeElement & { childNodes?: unknown[] };
+    editor.setAttribute('data-editor', '');
+    editor.setAttribute('role', 'textbox');
+    editor.setAttribute('contenteditable', 'plaintext-only');
+    editor.isConnected = false;
+    const chip = Object.assign(new FakeElement(env.document, 'span'), { nodeType: 1 });
+    chip.setAttribute('contenteditable', 'false');
+    const setEditorText = (value: string) => {
+      editor.childNodes = [{ nodeType: 3, textContent: value }, chip, { nodeType: 3, textContent: ' ' }];
+      editor.textContent = `${value} `;
+    };
+    textarea.onDispatch = (event) => {
+      if (event.type !== 'paste') return;
+      textarea.hidden = true;
+      editor.isConnected = true;
+      form.appendChild(editor);
+      setEditorText(textarea.value);
+    };
+    env.sendButton!.onClick = () => {
+      editor.remove();
+      editor.isConnected = false;
+      textarea.hidden = false;
+      textarea.value = '';
+    };
+    return { env, textarea, editor, setEditorText };
+  };
+  const dispatchMeta = (handler: (message: BridgeMessage) => void) =>
+    dispatchAdapter(handler, metaAdapter({ adapterVersion: 3 }));
+  const META_PROMPT = 'first line\n    a  b\n\n<x y="1">\nlast ';
+
+  it('sends a Meta image turn from the attachment editor without filling it again', async () => {
+    vi.useFakeTimers();
+    const { env, textarea, editor } = mountMetaAttachment();
+    const submit = env.sendButton!;
+    const consume = submit.onClick!;
+    submit.disabled = true;
+    const handler = await installEngine(env);
+    dispatchMeta(handler);
+    sendImageTo(handler, 'meta', META_PROMPT);
+    await vi.advanceTimersByTimeAsync(500);
+    handler({ v: 1, action: 'CHECK_STATUS', provider: 'meta' } as BridgeMessage);
+    expect(env.emitted.at(-1)?.payload).toMatchObject({ login: 'logged_in' });
+    submit.disabled = false;
+    submit.onClick = () => {
+      expect(editor.textContent).toBe(`${META_PROMPT} `);
+      consume();
+    };
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(submit.clickCount).toBe(1);
+    expect(textarea.events.filter((type) => type === 'input')).toHaveLength(1);
+    expect(editor.events).not.toContain('input');
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  it('counts a line break element in the Meta attachment editor as a newline', async () => {
+    vi.useFakeTimers();
+    const { env, editor } = mountMetaAttachment();
+    const submit = env.sendButton!;
+    const handler = await installEngine(env);
+    dispatchMeta(handler);
+    sendImageTo(handler, 'meta', 'first\nsecond');
+    await vi.advanceTimersByTimeAsync(1_000);
+    const lineBreak = Object.assign(new FakeElement(env.document, 'br'), { nodeType: 1 });
+    const chip = editor.childNodes![1];
+    editor.childNodes = [{ nodeType: 3, textContent: 'first' }, lineBreak, { nodeType: 3, textContent: 'second' }, chip];
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS);
+    expect(submit.clickCount).toBe(1);
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  it('waits for Meta Send to enable while an image uploads', async () => {
+    vi.useFakeTimers();
+    const { env } = mountMetaAttachment();
+    const submit = env.sendButton!;
+    submit.disabled = true;
+    const handler = await installEngine(env);
+    dispatchMeta(handler);
+    sendImageTo(handler, 'meta', META_PROMPT);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + 5_000);
+    expect(submit.clickCount).toBe(0);
+    expect(errorDone(env)).toBeUndefined();
+    submit.disabled = false;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(submit.clickCount).toBe(1);
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  it('reports a Meta Send that stays disabled after the image upload wait', async () => {
+    vi.useFakeTimers();
+    const { env, editor } = mountMetaAttachment();
+    env.sendButton!.disabled = true;
+    const handler = await installEngine(env);
+    dispatchMeta(handler);
+    sendImageTo(handler, 'meta', META_PROMPT);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + IMAGE_UPLOAD_SEND_TIMEOUT_MS + 2_000);
+    expect(errorDone(env)?.payload).toBe('[Error: meta send button disabled]');
+    expect([env.sendButton!.clickCount, keyEventCount(editor)]).toEqual([0, 0]);
+  });
+
+  it.each([
+    ['edited', 'typed by hand'],
+    ['cleared', ''],
+  ])('does not send or refill a Meta attachment editor whose text was %s', async (_case, value) => {
+    vi.useFakeTimers();
+    const { env, editor, setEditorText } = mountMetaAttachment();
+    env.sendButton!.disabled = true;
+    const handler = await installEngine(env);
+    dispatchMeta(handler);
+    sendImageTo(handler, 'meta', META_PROMPT);
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_SETTLE_MS + 1_000);
+    setEditorText(value);
+    env.sendButton!.disabled = false;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(errorDone(env)?.payload).toContain('meta composer changed before send');
+    expect([env.sendButton!.clickCount, keyEventCount(editor)]).toEqual([0, 0]);
+    expect(editor.events).not.toContain('input');
+    expect(editor.textContent).toBe(`${value} `);
+  });
+
+  it('still presses Enter for a disabled Meta Send on a turn without images', async () => {
+    vi.useFakeTimers();
+    const { env, textarea } = mountMetaAttachment();
+    env.sendButton!.disabled = true;
+    const handler = await installEngine(env);
+    dispatchMeta(handler);
+    send(handler, 'plain question', 'meta');
+    await vi.advanceTimersByTimeAsync(PRE_SEND_DELAY_MS + SEND_BUTTON_SELECTOR_TIMEOUT_MS);
+    expect(keyEventCount(textarea)).toBeGreaterThan(0);
+    expect(errorDone(env)).toBeUndefined();
+  });
+
+  // A long ChatGPT answer holds an editable writing block ahead of the composer in the DOM.
+  const mountWritingBlock = (env: FakeDomEnv) => {
+    const widget = new FakeElement(env.document, 'div');
+    widget.setAttribute('data-client-defined-widget', 'writing_block');
+    const surface = new FakeElement(env.document, 'div');
+    surface.setAttribute('data-oai-writing-block-surface', '');
+    const article = new FakeElement(env.document, 'div', 'An article about the ocean.');
+    article.setAttribute('class', 'ProseMirror');
+    article.setAttribute('contenteditable', 'true');
+    surface.appendChild(article);
+    widget.appendChild(surface);
+    env.document.body.appendChild(widget);
+    return article;
+  };
+  const dispatchWritingBlockPage = (handler: (message: BridgeMessage) => void) =>
+    dispatchAdapter(handler, {
+      provider: 'chatgpt',
+      inputSelectors: ['.ProseMirror[contenteditable="true"]'],
+      loginDetectors: ['.ProseMirror[contenteditable="true"]'],
+      inputStrategy: 'prosemirror-paste',
+    });
+
+  it('fills the ChatGPT composer and not the writing block above it', async () => {
+    vi.useFakeTimers();
+    const env = createEnv({ inputKind: 'textarea' });
+    env.document.execCommandResult = true;
+    env.document.execCommandMutates = true;
+    const article = mountWritingBlock(env);
+    const form = new FakeElement(env.document, 'form');
+    const composer = new FakeElement(env.document, 'div');
+    composer.setAttribute('class', 'ProseMirror');
+    composer.setAttribute('contenteditable', 'true');
+    form.appendChild(composer);
+    form.appendChild(env.sendButton!);
+    env.document.body.appendChild(form);
+    let sent = '';
+    env.sendButton!.onClick = () => {
+      sent = composer.textContent;
+      composer.setVisibleText('');
+    };
+    const handler = await installEngine(env);
+    dispatchWritingBlockPage(handler);
+    send(handler, 'next question', 'chatgpt');
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect([env.sendButton!.clickCount, sent]).toEqual([1, 'next question']);
+    expect([article.textContent, article.events]).toEqual(['An article about the ocean.', []]);
+  });
+
+  it('reports no ChatGPT composer when the only editor is a writing block', async () => {
+    vi.useFakeTimers();
+    const env = createEnv({ inputKind: 'textarea' });
+    env.document.execCommandResult = true;
+    env.document.execCommandMutates = true;
+    const article = mountWritingBlock(env);
+    const handler = await installEngine(env);
+    dispatchWritingBlockPage(handler);
+    send(handler, 'next question', 'chatgpt');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(errorDone(env)?.payload).toBe('[Error: chatgpt input element not found]');
+    expect([article.textContent, article.events]).toEqual(['An article about the ocean.', []]);
   });
 
   it('reports a spacing-only composer change as a whitespace difference', async () => {
@@ -6998,6 +7355,8 @@ class FakeElement {
   inert = false;
   isConnected = true;
   dispatchReturn = true;
+  handlesPaste = false;
+  files?: File[];
   clickThrows = false;
   clickCount = 0;
   focusTarget?: FakeElement;
@@ -7115,6 +7474,7 @@ class FakeElement {
     this.events.push(event.type);
     if (this.dispatchThrowTypes.has(event.type)) throw new Error('dispatch failed');
     this.onDispatch?.(event);
+    if (event.type === 'paste' && this.handlesPaste) return false;
     return this.dispatchReturn;
   }
 
