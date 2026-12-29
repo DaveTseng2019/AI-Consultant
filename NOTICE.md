@@ -13,6 +13,10 @@ Portions of this project adapt MIT-licensed ideas or implementation patterns fro
 
 The repository history and study notes retain more detailed provenance where applicable.
 
+## Upstream review on 2026-12-29
+
+The engine adapts provider controls and Markdown handling from [multi-ai-chat at 92bf7c2](https://github.com/TED-H-com/multi-ai-chat/commit/92bf7c2f53a23c5753bfedc762482ad8eb836209), including [localized ChatGPT composer labels](./injected/chatgptLabels.ts) (Copyright (c) 2026 Theodore Huang, [MIT License](./LICENSE)).
+
 ## Provider logos
 
 `src/assets/providers/*.png` are the marks of ChatGPT (OpenAI), Claude (Anthropic), Gemini

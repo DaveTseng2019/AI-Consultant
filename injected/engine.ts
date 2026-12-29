@@ -1,4 +1,5 @@
 import type { AIProvider, BridgeMessage } from '../shared/types';
+import { CHATGPT_FOLLOW_UP_LABELS, CHATGPT_STOP_LABELS } from './chatgptLabels';
 import { isProviderChallengeActive } from './challenge';
 import { buildReportDigest, type ReportElement } from './reportDigest';
 import { finalResponseText, serializeResponseText } from './responseSerializer';
@@ -44,6 +45,11 @@ function usesGrokLiveControls(config: AdapterConfig): boolean {
 
 function usesChatGptLiveControls(config: AdapterConfig): boolean {
   return config.provider === 'chatgpt' && [7, 8, 9].includes(config.adapterVersion);
+}
+
+// The bundled Claude adapter here is v5; upstream ships the same live controls with v6.
+function usesClaudeLiveControls(config: AdapterConfig): boolean {
+  return config.provider === 'claude' && [5, 6].includes(config.adapterVersion);
 }
 
 // Resolve live controls once for both capture and diagnostics.
@@ -96,7 +102,7 @@ export function effectiveAdapter(config: AdapterConfig): AdapterConfig {
     // Here a transcript root takes precedence over its nested reply-text fragments. The bundled
     // v5 adapter gets the same two bodies, and every version gets the whole message.
     const bodies = [
-      ...([5, 6].includes(config.adapterVersion)
+      ...(usesClaudeLiveControls(config)
         ? [
             '[data-testid="assistant-message"] [data-transcript-engine-root]',
             '[data-testid="assistant-message"] [data-perf-reply-text]',
@@ -157,6 +163,11 @@ const IMAGE_PASTE_SETTLE_MS = 2000;
 // Long enough for ProseMirror to re-render the composer from its own document. A check in the
 // same tick reads the DOM we just wrote, not the state the editor will settle on.
 const COMPOSER_SETTLE_MS = 300;
+// Claude may keep Send disabled while an attached image uploads (not verified on the live page),
+// so a turn with images waits this long for the button before reporting it as disabled.
+// notes: a fixed ceiling -- an upload slower than this still reports a disabled button. Watch the
+//        upload state on the page if that happens.
+const IMAGE_UPLOAD_SEND_TIMEOUT_MS = 15_000;
 const CHATGPT_INITIAL_SEND_CONFIRMATION_DELAY_MS = 10_000;
 const CHATGPT_FALLBACK_SEND_CONFIRMATION_DELAY_MS = 4_000;
 const CHATGPT_USER_MESSAGE_SELECTORS = [
@@ -174,7 +185,20 @@ const CHATGPT_LIVE_SEND_BUTTON_SELECTORS = [
   'button[id="composer-submit-button"]:not([data-testid="composer-stop-button"])',
   'button[data-testid="composer-send-button"]',
   CHATGPT_SEND_MESSAGE_BUTTON,
+  'button[data-composer-primary-action][type="submit"]',
 ];
+const PRIMARY_ACTION = 'button[data-composer-primary-action]';
+const RECORDING_BAR = '[data-dictation-recording-controls], [data-testid="audio-attachment-recording"]';
+const EDITORS = 'textarea, .ProseMirror, [contenteditable="true"]';
+const INACTIVE_CONTROL = '[hidden], [inert], [aria-hidden="true"], dialog, [role="dialog"]';
+const CLAUDE_SEND = /^(send( message)?|傳送訊息|送出|发送消息|送信|メッセージを送信|senden|nachricht senden|전송|메시지 보내기|envoyer( le message)?|enviar( mensaje| mensagem)?|invia( messaggio)?|kirim( pesan)?|संदेश भेजें)$/i;
+const CLAUDE_STOP = new Set([
+  '停止', '停止回應', '停止回答', '停止回复', '停止回覆', '応答を停止', '回答を停止', '応答を停止する', '回答を停止する',
+  '응답 중지', '답변 중지', '응답 생성 중지', 'Antwort stoppen', 'Antwort anhalten', 'Arrêter la réponse',
+  'Detener respuesta', 'Detener la respuesta', 'Interromper resposta', 'Interrompi risposta',
+]);
+const GEMINI_STOP = new Set(['Stop response', 'Stop', '停止回應', '回答を停止', '대답 생성 중지', 'Antwort stoppen', 'Parar resposta', '停止回覆']);
+const GEMINI_STOP_SELECTOR = 'button.send-button.stop, button[data-test-id="stop-button"]';
 const CHATGPT_COLLAPSED_PROMPT_MIN_SOURCE_CHARS = 512;
 const CHATGPT_COLLAPSED_PROMPT_MIN_VISIBLE_CHARS = 80;
 const CHATGPT_COLLAPSED_PROMPT_PREFIX_CHARS = 160;
@@ -471,6 +495,7 @@ class InactiveSendOperationError extends Error {
   let lastCompletionActivityAt = 0;
   let lastGrokThinking: boolean | undefined;
   let pendingPromptText = '';
+  let pendingTurnHasImages = false;
   let injectionStageTrail = '';
   let nativeDraftText = '';
   let nativeResponseBaseline: Element[] = [];
@@ -631,15 +656,21 @@ class InactiveSendOperationError extends Error {
     return null;
   }
 
-  function queryFirstVisible(selectors: string[] = []): Element | null {
+  function queryFirstVisible(
+    selectors: string[] = [],
+    accepts: (element: Element) => boolean = () => true,
+    root: ParentNode = document,
+  ): Element | null {
     for (const selector of selectors) {
-      const matches = document.querySelectorAll(selector);
+      const matches = root.querySelectorAll(selector);
       for (const match of matches) {
-        if (isElementVisible(match)) return match;
+        if (accepts(match) && isElementVisible(match)) return match;
       }
       // Lightweight test/fallback DOMs may implement querySelector without querySelectorAll.
-      const first = document.querySelector(selector);
-      if (first && isElementVisible(first)) return first;
+      if (!matches.length) {
+        const first = root.querySelector(selector);
+        if (first && accepts(first) && isElementVisible(first)) return first;
+      }
     }
     return null;
   }
@@ -725,10 +756,82 @@ class InactiveSendOperationError extends Error {
     return queryFirst(activeAdapter.inputSelectors);
   }
 
-  function visibleStopButton(activeAdapter: AdapterConfig): Element | null {
-    const liveGrokButton =
-      usesGrokLiveControls(activeAdapter) ? queryFirstVisible([GROK_LIVE_STOP_BUTTON_SELECTOR]) : null;
-    return liveGrokButton ?? queryFirstVisible(activeAdapter.stopButtonSelectors);
+  // A second form may hold a draft of its own. The form property also
+  // respects buttons associated with a form by ID rather than ancestry.
+  function ownsControl(input: Element, button: Element): boolean {
+    if (button.closest(INACTIVE_CONTROL)) return false;
+    const form = (button as HTMLButtonElement).form ?? button.closest('form');
+    if (form && !form.contains(input)) return false;
+    const fieldset = button.closest('fieldset');
+    if (!form && fieldset && !fieldset.contains(input)) return false;
+    // A form can itself contain several independently editable replies.
+    for (let parent = button.parentElement; parent; parent = parent.parentElement) {
+      if (parent.contains(input)) return true;
+      if (parent.querySelector(EDITORS)) return false;
+      if (parent === form) break;
+    }
+    return true;
+  }
+
+  function inComposer(button: Element, input: Element | null): boolean {
+    if (button.closest(INACTIVE_CONTROL)) return false;
+    const container = button.closest('form, fieldset, rich-textarea, .input-area, .input-area-container, .send-button-container')
+      ?? button.parentElement?.closest('[data-testid*="composer"]');
+    if (!container) return false;
+    return input ? ownsControl(input, button) : Boolean(container.querySelector(EDITORS));
+  }
+
+  function opensMenu(button: Element): boolean {
+    const popup = button.getAttribute('aria-haspopup');
+    return Boolean(popup && popup !== 'false');
+  }
+
+  function isStopControl(active: AdapterConfig, button: Element, clickable = false): boolean {
+    if (button.closest(INACTIVE_CONTROL) || opensMenu(button)) return false;
+    if (clickable && (isDisabled(button) || button.closest(RECORDING_BAR) || button.hasAttribute('data-stop-cooldown'))) return false;
+    const input = queryInput(active);
+    return !input || ownsControl(input, button);
+  }
+
+  function liveStopButton(active: AdapterConfig, clickable: boolean): Element | null {
+    const { provider, adapterVersion } = active;
+    const eligible = (button: Element) => isStopControl(active, button, clickable);
+    if (usesGrokLiveControls(active)) return queryFirstVisible([GROK_LIVE_STOP_BUTTON_SELECTOR], eligible);
+    if (provider === 'chatgpt' && adapterVersion === 9) {
+      return queryFirstVisible([PRIMARY_ACTION], button =>
+        eligible(button) && CHATGPT_STOP_LABELS.has(button.getAttribute('aria-label')?.trim() ?? '') &&
+        inComposer(button, queryInput(active)));
+    }
+    const claude = usesClaudeLiveControls(active);
+    const gemini = provider === 'gemini' && adapterVersion === 2;
+    if (!claude && !gemini) return null;
+    const labels = claude ? CLAUDE_STOP : GEMINI_STOP;
+    const scoped = (button: Element) => eligible(button) && inComposer(button, queryInput(active));
+    if (gemini) {
+      const dedicated = queryFirstVisible([GEMINI_STOP_SELECTOR], scoped);
+      if (dedicated) return dedicated;
+    }
+    return queryFirstVisible(['button[aria-label]'], button =>
+      labels.has(button.getAttribute('aria-label')?.trim() ?? '') && scoped(button));
+  }
+
+  function visibleStopButton(active: AdapterConfig): Element | null {
+    return liveStopButton(active, true) ?? queryFirstVisible(active.stopButtonSelectors, button =>
+      isStopControl(active, button, true));
+  }
+
+  function chatGptStreaming(active: AdapterConfig): boolean {
+    if (active.adapterVersion !== 9) return false;
+    const queuing = queryFirstVisible([PRIMARY_ACTION], button =>
+      button.getAttribute('type') === 'submit' &&
+      CHATGPT_FOLLOW_UP_LABELS.has(button.getAttribute('aria-label')?.trim() ?? '') &&
+      inComposer(button, queryInput(active)));
+    if (queuing) return true;
+    // A retained animation on an older answer cannot hold a newer turn open.
+    const bodies = document.querySelectorAll('[data-markdown-text-style="assistant-message"], [data-user-message-bubble]');
+    const last = bodies[bodies.length - 1];
+    return Boolean(last?.hasAttribute('data-markdown-animated') && !last.hasAttribute('data-user-message-bubble') &&
+      !last.closest(INACTIVE_CONTROL) && isElementVisible(last));
   }
 
   function stop() {
@@ -750,7 +853,7 @@ class InactiveSendOperationError extends Error {
     }
   }
 
-  function hasDetector(detectors: Detector[] = []): boolean {
+  function hasDetector(detectors: Detector[] = [], thinkingFor?: AdapterConfig): boolean {
     for (const detector of detectors) {
       const selector = typeof detector === 'string' ? detector : detector.selector;
       const matches = Array.from(document.querySelectorAll(selector));
@@ -758,6 +861,7 @@ class InactiveSendOperationError extends Error {
       if (first && !matches.includes(first)) matches.push(first);
       for (const element of matches) {
         if (!isElementVisible(element)) continue;
+        if (thinkingFor?.stopButtonSelectors?.includes(selector) && !isStopControl(thinkingFor, element)) continue;
         if (typeof detector === 'string') return true;
         const text = element.textContent ?? '';
         if (detector.textIncludes && !text.includes(detector.textIncludes)) continue;
@@ -872,10 +976,14 @@ class InactiveSendOperationError extends Error {
       doneWithError('adapter not installed', providerHint, sendOperation);
       return undefined;
     }
-    const input = await retryLookup(() => queryInput(activeAdapter), {
+    const selected = await retryLookup(() => {
+      const input = queryInput(activeAdapter);
+      return input && { input, draft: getInputText(input) };
+    }, {
       intervalMs: SELECTOR_RETRY_INTERVAL_MS,
       timeoutMs: INPUT_SELECTOR_TIMEOUT_MS,
     });
+    const input = selected?.input;
     if (!isActiveSendOperation(sendOperation)) return undefined;
     if (!input) {
       doneWithError(`${activeAdapter.provider} input element not found`, activeAdapter.provider, sendOperation);
@@ -906,13 +1014,14 @@ class InactiveSendOperationError extends Error {
       const fillStartedAt = Date.now();
       await syncFillTitleTurn();
       assertCanMutate();
+      assertDraftUnchanged(input, selected.draft, text);
       await inputStrategies[activeAdapter.inputStrategy](input, text, assertCanMutate);
       assertCanMutate();
       emitComposerFill('done', fillChars, Math.max(0, Date.now() - fillStartedAt));
       assertInputLanded(input, text, activeAdapter.inputStrategy);
       // After the text, never before: the paste strategies select the whole editor before pasting,
       // which would take an inline image with it.
-      await pasteImages(input, images, assertCanMutate);
+      if ((await pasteImages(input, images, assertCanMutate)) > 0) pendingTurnHasImages = true;
     } catch (error) {
       if (error instanceof ChallengeActiveError) {
         return undefined;
@@ -932,6 +1041,7 @@ class InactiveSendOperationError extends Error {
   }
 
   async function pasteImages(input: Element, images: readonly string[], assertCanMutate: ChallengeMutationGuard) {
+    let pasted = 0;
     for (const dataUrl of images) {
       const file = fileFromDataUrl(dataUrl);
       if (!file) {
@@ -946,9 +1056,11 @@ class InactiveSendOperationError extends Error {
         new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }),
       );
       assertCanMutate();
+      pasted += 1;
       await sleep(IMAGE_PASTE_SETTLE_MS);
       assertCanMutate();
     }
+    return pasted;
   }
 
   async function sendMessage(
@@ -994,6 +1106,7 @@ class InactiveSendOperationError extends Error {
     lastChunkTime = -Infinity;
     lastCompletionActivityAt = Date.now();
     pendingPromptText = text;
+    pendingTurnHasImages = false;
     injectionStageTrail = '';
     chatGptPreSendUserTurns = matchingChatGptUserTurns(activeAdapter, text);
     matchingChatGptUserTurnBaseline = chatGptPreSendUserTurns.length;
@@ -1195,6 +1308,10 @@ class InactiveSendOperationError extends Error {
       return;
     }
 
+    if (!composerTextMatches(currentInput, pendingPromptText)) {
+      doneWithError(activeAdapter.provider + ' composer changed before retry', activeAdapter.provider, sendOperation);
+      return;
+    }
     const sendButton = querySendButton(activeAdapter, currentInput);
     if (
       activeAdapter.provider !== 'chatgpt' &&
@@ -1286,11 +1403,16 @@ class InactiveSendOperationError extends Error {
       return { ok: false, path: 'enter-key', detail: 'provider resumed generation before activation' };
     }
     if (activeAdapter.sendStrategy !== 'enter') {
-      let sendBtn = await retryLookup(
-        () => (liveInput ? querySendButton(activeAdapter, liveInput) : null),
+      // Claude may keep Send disabled while an attached image uploads (not verified live).
+      const awaitsUpload = activeAdapter.provider === 'claude' && pendingTurnHasImages;
+      await retryLookup(
+        () => {
+          const button = liveInput ? querySendButton(activeAdapter, liveInput) : null;
+          return awaitsUpload && button && isDisabled(button) ? null : button;
+        },
         {
-        intervalMs: SELECTOR_RETRY_INTERVAL_MS,
-        timeoutMs: SEND_BUTTON_SELECTOR_TIMEOUT_MS,
+          intervalMs: SELECTOR_RETRY_INTERVAL_MS,
+          timeoutMs: awaitsUpload ? IMAGE_UPLOAD_SEND_TIMEOUT_MS : SEND_BUTTON_SELECTOR_TIMEOUT_MS,
         },
       );
       if (!isActiveSendOperation(sendOperation)) {
@@ -1314,12 +1436,15 @@ class InactiveSendOperationError extends Error {
       if (!revalidatedInput) {
         return { ok: false, path: 'button-click', detail: 'live composer changed before activation' };
       }
-      if (revalidatedInput !== liveInput) {
-        liveInput = revalidatedInput;
-        sendBtn = querySendButton(activeAdapter, liveInput);
-      }
+      liveInput = revalidatedInput;
+      // A page may replace its Send control without remounting the editor.
+      const sendBtn = querySendButton(activeAdapter, liveInput);
       if (sendBtn) {
         if (isDisabled(sendBtn)) {
+          if (activeAdapter.provider === 'claude') {
+            doneWithError('claude send button disabled', activeAdapter.provider, sendOperation);
+            return { ok: false, path: 'button-click', detail: 'send button disabled' };
+          }
           logEngine(`${activeAdapter.provider} send path: send button disabled; falling back to enter`);
         } else {
           if (allowComposerRestore && rejectSendWhileProviderGenerating(activeAdapter.provider, sendOperation)) {
@@ -1369,7 +1494,6 @@ class InactiveSendOperationError extends Error {
     sendOperation: number,
     allowComposerRestore: boolean,
   ): Promise<Element | null> {
-    if (!['chatgpt', 'grok', 'meta'].includes(activeAdapter.provider)) return stagedInput;
     const provider = activeAdapter.provider;
     const liveInput = await retryLookup(() => queryInput(activeAdapter), {
       intervalMs: SELECTOR_RETRY_INTERVAL_MS,
@@ -1394,6 +1518,10 @@ class InactiveSendOperationError extends Error {
       return null;
     }
     if (!allowComposerRestore) return null;
+    if (liveInput === stagedInput && ['claude', 'gemini'].includes(provider)) {
+      doneWithError(provider + ' composer changed before send', provider, sendOperation);
+      return null;
+    }
 
     const assertCanMutate = () => {
       if (!isActiveSendOperation(sendOperation)) throw new InactiveSendOperationError();
@@ -1408,6 +1536,7 @@ class InactiveSendOperationError extends Error {
       const fillStartedAt = Date.now();
       await syncFillTitleTurn();
       assertCanMutate();
+      assertDraftUnchanged(liveInput, '', pendingPromptText);
       await inputStrategies[activeAdapter.inputStrategy](liveInput, pendingPromptText, assertCanMutate);
       emitComposerFill('done', fillChars, Math.max(0, Date.now() - fillStartedAt));
       assertCanMutate();
@@ -1425,11 +1554,27 @@ class InactiveSendOperationError extends Error {
     }
   }
 
+  // Some editors restore a saved draft synchronously on focus. Never
+  // replace text that appeared after this operation chose the editor.
+  function assertDraftUnchanged(editor: Element, before: string, text: string) {
+    const after = getInputText(editor);
+    if (after !== before && after.trim() && !composerTextMatches(editor, text)) {
+      throw new InputInjectionError('composer changed during injection');
+    }
+  }
+
+  function focusForInjection(editor: HTMLElement, text: string, assertCanMutate: ChallengeMutationGuard) {
+    assertCanMutate();
+    const before = getInputText(editor);
+    tryFocus(editor, 'composer');
+    assertCanMutate();
+    assertDraftUnchanged(editor, before, text);
+    return before;
+  }
+
   function defaultInjectInput(input: Element, text: string, assertCanMutate: ChallengeMutationGuard) {
     const el = input as HTMLElement;
-    assertCanMutate();
-    tryFocus(el, 'default input');
-    assertCanMutate();
+    focusForInjection(el, text, assertCanMutate);
 
     if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
       const inputPrototype = input instanceof HTMLTextAreaElement
@@ -1493,9 +1638,7 @@ class InactiveSendOperationError extends Error {
     recordInjectionStage(
       `want:${compactVisibleText(text).length} before:${compactVisibleText(getInputText(el)).length}`,
     );
-    assertCanMutate();
-    tryFocus(editor, 'prosemirror editor');
-    assertCanMutate();
+    const before = focusForInjection(editor, text, assertCanMutate);
 
     // Grok currently serves both ProseMirror and native textarea composer cohorts. The adapter's
     // frozen seed still names the ProseMirror strategy, so route a live textarea through React's
@@ -1515,8 +1658,6 @@ class InactiveSendOperationError extends Error {
     await clearProseMirrorComposer(editor, assertCanMutate);
 
     try {
-      tryFocus(editor, 'prosemirror paste');
-      assertCanMutate();
       const selection = window.getSelection();
       if (!selection) throw new InputInjectionError('selection unavailable');
       const range = document.createRange();
@@ -1542,7 +1683,7 @@ class InactiveSendOperationError extends Error {
       assertCanMutate();
       recordInjectionStage(`paste:${compactVisibleText(getInputText(editor)).length}`);
     } catch (error) {
-      if (error instanceof ChallengeActiveError) throw error;
+      if (error instanceof ChallengeActiveError || error instanceof InactiveSendOperationError) throw error;
       recordInjectionStage('paste:threw');
       logEngine(`prosemirror synthetic paste failed: ${errorMessage(error)}`);
     }
@@ -1552,9 +1693,9 @@ class InactiveSendOperationError extends Error {
     // write about to be reverted. Every fallback that runs on top of a good paste is what puts the
     // prompt in twice.
     if (!composerTextMatches(editor, text)) {
+      assertDraftUnchanged(editor, before, text);
       try {
-        tryFocus(editor, 'prosemirror insertText fallback');
-        assertCanMutate();
+        focusForInjection(editor, text, assertCanMutate);
         const selection = window.getSelection();
         if (!selection) throw new InputInjectionError('selection unavailable');
         const range = document.createRange();
@@ -1574,7 +1715,7 @@ class InactiveSendOperationError extends Error {
         }
         recordInjectionStage(`insertText:${compactVisibleText(getInputText(editor)).length}`);
       } catch (error) {
-        if (error instanceof ChallengeActiveError) throw error;
+        if (error instanceof ChallengeActiveError || error instanceof InactiveSendOperationError) throw error;
         recordInjectionStage('insertText:threw');
         logEngine(`prosemirror insertText fallback failed: ${errorMessage(error)}`);
       }
@@ -1582,6 +1723,7 @@ class InactiveSendOperationError extends Error {
 
     assertCanMutate();
     if (!composerTextMatches(editor, text)) {
+      assertDraftUnchanged(editor, before, text);
       assertCanMutate();
       editor.replaceChildren();
       const p = document.createElement('p');
@@ -1603,9 +1745,7 @@ class InactiveSendOperationError extends Error {
 
   async function quillAngularInput(el: Element, text: string, assertCanMutate: ChallengeMutationGuard) {
     const editor = el as HTMLElement;
-    assertCanMutate();
-    tryFocus(editor, 'quill editor');
-    assertCanMutate();
+    focusForInjection(editor, text, assertCanMutate);
     // Trusted-Types-safe clear: Gemini enforces Trusted Types (CSP), under which ANY innerHTML
     // assignment — even '' — throws "requires 'TrustedHTML' assignment". replaceChildren() removes
     // all children with no HTML parsing, so it never trips Trusted Types.
@@ -1628,8 +1768,7 @@ class InactiveSendOperationError extends Error {
     await Promise.resolve();
     assertCanMutate();
     if (!editor.textContent?.trim()) {
-      tryFocus(editor, 'quill fallback');
-      assertCanMutate();
+      focusForInjection(editor, text, assertCanMutate);
       const inserted = execInsertText(text);
       assertCanMutate();
       if (!inserted) throw new InputInjectionError('quill fallback execCommand insertText returned false');
@@ -1672,7 +1811,7 @@ class InactiveSendOperationError extends Error {
     }
     // A reply-text fragment can leave code or prose unmarked beside it. Keep
     // the narrower legacy font body when there are no such fragments.
-    if (adapter?.provider === 'claude' && [5, 6].includes(adapter.adapterVersion)) {
+    if (adapter && usesClaudeLiveControls(adapter)) {
       const transcript = group.findIndex(element => element.hasAttribute('data-transcript-engine-root'));
       if (transcript >= 0 && transcript < deepest && group.some(element => element.hasAttribute('data-perf-reply-text'))) {
         deepest = transcript;
@@ -2024,7 +2163,8 @@ class InactiveSendOperationError extends Error {
     const activeTurn = turn ?? latestChatGptTurn();
     const stopSelectors = adapter?.provider === 'chatgpt' && !usesChatGptLiveControls(adapter)
       ? adapter.stopButtonSelectors : CHATGPT_STRONG_STOP_SELECTORS;
-    if (queryFirstVisible(stopSelectors)) return true;
+    if (adapter?.provider === 'chatgpt' && (chatGptStreaming(adapter) || liveStopButton(adapter, false))) return true;
+    if (queryFirstVisible(stopSelectors, button => !!adapter && isStopControl(adapter, button))) return true;
     if (activeTurn && queryFirstVisibleWithin(activeTurn, CHATGPT_STRONG_ACTIVITY_SELECTORS)) return true;
     if (activeTurn && chatGptTurnHasActiveProgress(activeTurn)) return true;
     if (chatGptHasPlainActivityLabel(activeTurn)) return true;
@@ -2211,6 +2351,12 @@ class InactiveSendOperationError extends Error {
     if (providerHint && providerHint !== adapter.provider) return false;
     // Passive indicators like a completed progress bar can outlive the abandoned turn.
     if (passivelyCancelled && visibleStopButton(adapter)) return true;
+    if (usesClaudeLiveControls(adapter) ||
+        (adapter.provider === 'gemini' && adapter.adapterVersion === 2)) {
+      const active = adapter;
+      return Boolean(liveStopButton(active, false) || queryFirstVisible(active.stopButtonSelectors, button =>
+        isStopControl(active, button) && inComposer(button, queryInput(active))));
+    }
     return adapter.provider === 'chatgpt' && chatGptHasStrongActivity();
   }
 
@@ -2268,8 +2414,8 @@ class InactiveSendOperationError extends Error {
   }
 
   function isThinking(): boolean {
-    const thinking = hasDetector(adapter?.thinkingDetectors)
-      || Boolean(adapter && usesGrokLiveControls(adapter) && queryFirstVisible([GROK_LIVE_STOP_BUTTON_SELECTOR]))
+    const thinking = hasDetector(adapter?.thinkingDetectors, adapter ?? undefined)
+      || Boolean(adapter && liveStopButton(adapter, false))
       || Boolean(adapter?.provider === 'meta' && document.querySelector(META_BUSY_COMPOSER));
     if (!thinking) passivelyCancelled = false;
     return thinking;
@@ -2623,7 +2769,13 @@ class InactiveSendOperationError extends Error {
   function getInputText(input: Element | null): string {
     if (!input) return '';
     if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) return input.value;
-    return input.textContent ?? '';
+    // Quill writes one P per line. Reading innerText can erase indentation
+    // under normal white-space rules, while textContent alone joins the lines.
+    const nodes = Array.from(input.childNodes ?? []);
+    if (nodes.length && nodes.every(node => node.nodeName === 'P' && !(node as Element).querySelector('br'))) {
+      return nodes.map(node => node.textContent).join('\n');
+    }
+    return (input as HTMLElement).innerText || input.textContent || '';
   }
 
   function assertInputLanded(input: Element, text: string, strategy: InputStrategyName) {
@@ -2640,7 +2792,17 @@ class InactiveSendOperationError extends Error {
   }
 
   function composerTextMatches(input: Element, expected: string): boolean {
-    return compactVisibleText(getInputText(input)) === compactVisibleText(expected);
+    // A rich editor may render a run of spaces with nonbreaking spaces,
+    // or a blank paragraph with a single one. Keep the actual indentation.
+    const normalize = (value: string) => value.replace(/\r\n?/g, '\n');
+    const actual = normalize(getInputText(input));
+    if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) return actual === normalize(expected);
+    const rich = (value: string) => value
+      .replace(/^\u00a0$/gm, '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\n+/g, '\n')
+      .replace(/^\n|\n$/g, '');
+    return rich(actual) === rich(normalize(expected));
   }
 
   function compactVisibleText(value: string): string {
@@ -2659,7 +2821,12 @@ class InactiveSendOperationError extends Error {
   // visible in the composer, so the mismatch is in characters nobody can see. Report where the
   // two strings part company so one screenshot is enough to tell truncation from rewriting.
   function composerMismatchDetail(input: Element, expected: string): string {
-    const detail = textDivergence(compactVisibleText(getInputText(input)), compactVisibleText(expected), 'composer');
+    const actual = getInputText(input);
+    // The compacted form below drops whitespace, so it would report a spacing-only difference as
+    // a truncation at the very end.
+    const detail = actual.replace(/\s+/g, '') === expected.replace(/\s+/g, '')
+      ? 'whitespace differs'
+      : textDivergence(compactVisibleText(actual), compactVisibleText(expected), 'composer');
     return `${detail}; stages ${injectionStageTrail || 'none'}`;
   }
 
@@ -2844,18 +3011,32 @@ class InactiveSendOperationError extends Error {
   }
 
   function querySendButton(activeAdapter: AdapterConfig, input: Element): Element | null {
-    const selectors = activeAdapter.sendButtonSelectors;
-    const closest = (input as Element & { closest?: (selectors: string) => Element | null }).closest;
-    if (typeof closest === 'function') {
-      const container = closest.call(input, 'form, fieldset, [data-testid*="composer"]');
-      if (container) {
-        for (const selector of selectors) {
-          const candidate = container.querySelector(selector);
-          if (candidate) return candidate;
-        }
+    const { provider, adapterVersion, sendButtonSelectors } = activeAdapter;
+    const claude = usesClaudeLiveControls(activeAdapter);
+    const selectors = claude
+      ? ['button[data-testid="send-button"]', ...sendButtonSelectors, 'button[aria-label]', 'fieldset button[type="submit"]']
+      : sendButtonSelectors;
+    const accepts = (button: Element) => {
+      if (!ownsControl(input, button) || button.closest(RECORDING_BAR)) return false;
+      const label = button.getAttribute('aria-label')?.trim() ?? '';
+      if (provider === 'chatgpt' && adapterVersion === 9 && button.hasAttribute('data-composer-primary-action')) {
+        return button.getAttribute('type') === 'submit' && !CHATGPT_STOP_LABELS.has(label) &&
+          !CHATGPT_FOLLOW_UP_LABELS.has(label) && inComposer(button, input);
       }
-    }
-    return queryFirst(selectors);
+      if (claude) {
+        if (opensMenu(button) || CLAUDE_STOP.has(label)) return false;
+        return button.getAttribute('data-testid') === 'send-button' || CLAUDE_SEND.test(label) ||
+          (!label && button.closest('fieldset')?.contains(input) === true && button.getAttribute('type') === 'submit');
+      }
+      if (provider === 'gemini' && adapterVersion === 2) {
+        if (button.tagName.toLowerCase() !== 'button' || button.closest(GEMINI_STOP_SELECTOR) || GEMINI_STOP.has(label)) return false;
+        return Boolean(button.closest('button.send-button, button.send-message-button, button[data-mat-icon-name="send"]')) ||
+          inComposer(button, input);
+      }
+      return true;
+    };
+    const container = input.closest('form, fieldset, [data-testid*="composer"]');
+    return (container && queryFirstVisible(selectors, accepts, container)) ?? queryFirstVisible(selectors, accepts);
   }
 
   function execInsertText(text: string): boolean {
@@ -2870,6 +3051,10 @@ class InactiveSendOperationError extends Error {
   function clickElement(el: Element, label: string): boolean {
     if (isDisabled(el)) return false;
     tryFocus(el, label);
+    if (!adapter || !waitingForResponse || !lastActivatedInput || queryInput(adapter) !== lastActivatedInput ||
+        abortAutomationForChallenge(adapter.provider, true, 'send', activeSendOperation) ||
+        !composerTextMatches(lastActivatedInput, pendingPromptText) ||
+        querySendButton(adapter, lastActivatedInput) !== el || isDisabled(el)) return false;
     const click = (el as HTMLElement).click;
     if (typeof click !== 'function') return false;
     try {
@@ -2893,7 +3078,15 @@ class InactiveSendOperationError extends Error {
 
   function dispatchEnter(input: Element): boolean {
     tryFocus(input, 'send input');
-    const target = document.activeElement ?? input;
+    if (!adapter || !waitingForResponse || queryInput(adapter) !== input ||
+        abortAutomationForChallenge(adapter.provider, true, 'send', activeSendOperation) ||
+        !composerTextMatches(input, pendingPromptText)) return false;
+    if (usesClaudeLiveControls(adapter)) {
+      const button = querySendButton(adapter, input);
+      if (button && isDisabled(button)) return false;
+    }
+    const focused = document.activeElement;
+    const target = focused && input.contains(focused) ? focused : input;
     if (dispatchEnterToTarget(target)) return true;
     if (target !== input) return dispatchEnterToTarget(input);
     return false;
