@@ -6,6 +6,32 @@ The full notes for each version are on [GitHub releases](https://github.com/Dave
 Dates are the release date (UTC). The repo pins `0.0.0` on purpose; the real number is injected by
 the release CI from the tag.
 
+## [v0.0.32](https://github.com/DaveTseng2019/AI-Consultant/releases/tag/v0.0.32) — 2026-12-29
+
+- Fixed: with an image attached, Claude received the text only and answered that it saw no image. The
+  image now goes through the upload field of the Claude page.
+- Fixed: with an image attached, Meta AI reported an error and the question was not sent.
+- Fixed: when Gemini does not take an image, the turn stops and says why instead of sending the text
+  alone. Before a Gemini account accepts its first image, paste one in the Gemini page and accept its
+  notice.
+- Fixed: code blocks in ChatGPT answers keep their indentation and are fenced as code.
+- Fixed: when a ChatGPT answer holds an editable writing block, the next question goes into the real
+  composer.
+- Fixed: Grok answers started with a stray "Grok" title, and when only the title was captured the
+  answer itself was lost.
+- Changed: Send and Stop press only the controls of the active composer, never voice, queue or another
+  form's buttons. ChatGPT's buttons are recognised in many interface languages. A draft that the page
+  restores by itself is not overwritten.
+- Changed: captured answers keep the starting number of a list and the indentation of code blocks
+  inside lists and quotes, and leave hidden table rows out.
+- Changed: upgraded to Tauri 2.13.1. The Linux AppImage runs on native Wayland; set
+  `GDK_BACKEND=x11` to use X11.
+- The image and code block fixes were checked on a Windows development build with real accounts on all
+  five AIs. The Gemini message and the ChatGPT writing block have automated tests only. macOS has
+  automated tests and builds only.
+- Known limits: ChatGPT can report `send could not be confirmed` although the question was sent (seen
+  once). Gemini can hang when you send right after pressing Stop.
+
 ## [v0.0.31](https://github.com/DaveTseng2019/AI-Consultant/releases/tag/v0.0.31) — 2026-12-24
 
 - Fixed: Claude's human check never passed, and the pane stayed on "Opening" or "Checking".

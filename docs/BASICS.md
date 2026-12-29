@@ -201,6 +201,8 @@ providerResponse.ts Take the text back, hand it to the next step or into the tra
 Paste them into the composer with `Ctrl + V` or `Alt + V`. Up to 4 images, 4 MB each.
 The "insert file" button takes plain-text files only, never images. The app does not capture
 your screen; you put the image on the clipboard.
+Before a Gemini account accepts its first image, paste one in the Gemini page and accept its notice.
+Until then the app stops that turn and says why.
 
 **Serial modes send them too.** The images belong to the run, not to one step
 (`src/workflow/pendingImages.ts`). Each provider receives them on its first step; later steps on

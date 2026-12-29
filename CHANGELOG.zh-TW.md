@@ -5,6 +5,20 @@
 每個版本的完整說明，請看 [GitHub releases](https://github.com/DaveTseng2019/AI-Consultant/releases)。日期是發佈日（UTC）。
 repo 裡的版號固定是 `0.0.0`。正式的版號由發佈用的 CI 依照 tag 寫入。
 
+## [v0.0.32](https://github.com/DaveTseng2019/AI-Consultant/releases/tag/v0.0.32) — 2026-12-29
+
+- 修正：附上圖片提問時，Claude 只收到文字、回答看不到圖片。圖片現在經由 Claude 頁面的上傳欄位送入。
+- 修正：附上圖片提問時，Meta AI 回報錯誤，問題沒有送出。
+- 修正：Gemini 沒有收下圖片時，這一輪停止並顯示原因，不會只送出文字。Gemini 帳號第一次收圖之前，要在 Gemini 頁面貼一張圖並同意它的告知。
+- 修正：ChatGPT 回答裡的程式碼區塊保留縮排，並放在程式碼框裡。
+- 修正：ChatGPT 回答裡有可編輯的文章區塊時，下一個問題填進真正的輸入框。
+- 修正：Grok 回答開頭混進「Grok」標題；只抓到標題時，回答本文會遺失。
+- 改變：送出與停止只按目前輸入框的按鈕，不按語音、排隊或其他表單的按鈕。ChatGPT 多種介面語言的按鈕都認得。頁面自己還原的草稿不會被覆蓋。
+- 改變：抓到的回答保留清單的起始編號，以及清單與引用裡程式碼框的縮排；表格不含隱藏的列。
+- 改變：升級到 Tauri 2.13.1。Linux 的 AppImage 使用原生 Wayland；要用 X11，啟動時加上 `GDK_BACKEND=x11`。
+- 上面最後三項以外的圖片與程式碼修正，在 Windows 開發建置上用五家 AI 的真實帳號測過。Gemini 的錯誤提示、ChatGPT 文章區塊只有自動化測試。macOS 只有自動化測試與建置。
+- 已知限制：ChatGPT 偶爾回報 `send could not be confirmed`，但問題其實已經送出（看到 1 次）。Gemini 按停止後馬上再送，可能卡住。
+
 ## [v0.0.31](https://github.com/DaveTseng2019/AI-Consultant/releases/tag/v0.0.31) — 2026-12-24
 
 - 修正：Claude 出現人機驗證時一直過不了，窗格停在「開啟中」或「狀態過期」。app 現在等 Claude 的頁面真的打開之後才開始運作，不會干擾驗證。驗證進行中，卡片會顯示「請登入」，在窗格裡完成驗證即可。
